@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<maintainer type="person">
+		<name>Thomas Haschka</name>
+	</maintainer>
+	<longdescription lang="en">
+		iame is a terminal client for the Matrix chat protocol with two panes
+		(rooms and conversation), Emacs key bindings, mouse support, end-to-end
+		encryption with emoji verification and recovery keys, profile pictures
+		and inline images (sixel or Unicode half blocks), incremental message
+		search and 1:1 voice/video calls via GStreamer.
+	</longdescription>
+	<use>
+		<flag name="calls">Enable 1:1 voice and video calls using <pkg>media-libs/gstreamer</pkg> and webrtcbin</flag>
+	</use>
+	<upstream>
+		<remote-id type="github">haschka/iame</remote-id>
+	</upstream>
+</pkgmetadata>

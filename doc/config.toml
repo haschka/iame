@@ -1,0 +1,67 @@
+# iame configuration file
+#
+# All settings are optional; the values shown here are the defaults.
+
+# External programs used to open attachments. The file path is appended
+# as the last argument. Use "xdg-open" if you prefer your desktop defaults.
+image_viewer = "feh --scale-down --auto-zoom"
+video_player = "mpv"
+audio_player = "mpv --force-window=yes"
+file_opener  = "xdg-open"
+
+# Where downloaded attachments are stored (defaults to ~/Downloads/iame).
+# download_dir = "/home/me/Downloads/matrix"
+
+# Show inline image previews in the timeline.
+image_previews = true
+# Maximum height (in terminal rows) of inline previews.
+max_preview_height = 14
+# Maximum width (in terminal columns) of inline previews.
+max_preview_width = 60
+
+# Graphics protocol: "auto", "kitty", "sixel", "iterm2" or "halfblocks".
+# "auto" queries the terminal and falls back to unicode half blocks.
+image_protocol = "auto"
+
+# Icon style: "text" uses only symbols found in ordinary monospace fonts
+# (e.g. DejaVu Sans Mono) and shows common emoji as text like +1 or :D.
+# Use "emoji" if your terminal font setup can display colour emoji.
+icons = "text"
+
+# Show profile pictures in the room list and next to messages.
+avatars = true
+
+# Width of the room list pane (can also be dragged with the mouse).
+room_list_width = 34
+
+# Two-line room list entries with avatar + last message preview.
+# Set to false for a compact one-line list.
+room_list_previews = true
+
+# Enable mouse support (click, scroll, right-click menus, drag the divider).
+# Toggle at runtime with F2 (handy to select text with the terminal).
+mouse = true
+
+# Desktop notifications via notify-send for DMs and mentions.
+notifications = true
+
+# Send typing notifications and read receipts.
+send_typing = true
+send_read_receipts = true
+
+# Calls (1:1 voice/video via GStreamer). These are GStreamer element
+# descriptions; e.g. audio_source = "alsasrc device=hw:1" or
+# video_source = "v4l2src device=/dev/video2".
+audio_source = "alsasrc"
+audio_sink   = "autoaudiosink"
+video_source = "v4l2src device=/dev/video0"
+video_sink   = "glimagesink"
+
+# strftime format for message times.
+time_format = "%H:%M"
+
+# Messages from the same sender within this many minutes are grouped.
+group_minutes = 10
+
+# Show join/leave and other membership/state events in the timeline.
+show_state_events = true

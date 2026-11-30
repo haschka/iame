@@ -1,0 +1,404 @@
+.TH IAME 1 "November 2026" "iame 0.1.0" "User Commands"
+.SH NAME
+iame \- friendly terminal Matrix client with Emacs key bindings
+.SH SYNOPSIS
+.B iame
+.RB [ \-\-profile
+.IR name ]
+.RB [ \-\-logout ]
+.RB [ \-\-print\-config ]
+.RB [ \-\-version ]
+.RB [ \-\-help ]
+.SH DESCRIPTION
+.B iame
+is a terminal client for the Matrix chat protocol.
+It shows rooms and direct chats in a pane on the left and the selected
+conversation on the right, with profile pictures, inline image previews,
+replies, reactions, edits and read markers.
+Messages are end\-to\-end encrypted; devices are verified by comparing
+emojis or unlocked with a recovery key.
+.PP
+Editing follows Emacs conventions, commands are run with
+.BR M\-x ,
+and everything can also be done with the mouse.
+One\-to\-one voice and video calls are supported through GStreamer.
+.PP
+On the first start
+.B iame
+asks for a Matrix ID (for example
+.IR @alice:matrix.org )
+and a password, or performs single sign\-on in the web browser if the
+homeserver offers it.
+The session is stored and restored on later starts.
+.SH OPTIONS
+.TP
+.BI \-\-profile " name"
+Use a separate account with its own session and keys
+(default:
+.IR default ).
+.TP
+.B \-\-logout
+Log out the session of the profile and delete its local data, including
+the encryption keys of this device.
+.TP
+.B \-\-print\-config
+Print the default configuration file, with comments, to standard output.
+.TP
+.BR \-V ", " \-\-version
+Print the version and exit.
+.TP
+.BR \-h ", " \-\-help
+Print a short usage summary.
+.SH SCREEN
+The window is divided into the title bar (account, connection and
+encryption state), the room list, the conversation with its header and
+the composer, and the echo area at the bottom, which shows messages, key
+hints and the minibuffer for
+.B M\-x
+and incremental search.
+Press
+.B F1
+for a scrollable list of all key bindings.
+.SH KEY BINDINGS
+Keys are written in Emacs notation:
+.B C\-x
+means Control+x,
+.B M\-x
+means Meta (Alt)+x or Escape followed by x.
+.SS Global
+.TP
+.B C\-x b
+Switch room with fuzzy search.
+.TP
+.BR M\-Up ", " M\-Down ", " M\-1 " ... " M\-9
+Previous / next room, jump to room number
+.IR n .
+.TP
+.BR "C\-x o" ", " Tab " (empty composer), " S\-Tab
+Cycle focus between room list, timeline and composer.
+.TP
+.B M\-x
+Run a command (see
+.BR COMMANDS ).
+.TP
+.BR C\-r ", " C\-s
+Incremental search backward / forward in the messages of the room (see
+.BR SEARCH ).
+.TP
+.BR PgUp ", " M\-v ", " PgDn ", " C\-v
+Scroll the conversation.
+.TP
+.B C\-l
+Jump to the newest message and redraw the screen.
+.TP
+.B C\-x k
+Leave the current room (asks for confirmation).
+.TP
+.BR "C\-x C\-c" ", " C\-q
+Quit.
+.TP
+.BR C\-g ", " Escape
+Cancel.
+.TP
+.B F1
+Help.
+.TP
+.B F2
+Toggle mouse capture (turn it off to select text with the terminal).
+.SS Composer
+.TP
+.B Enter
+Send the message (Markdown is supported).
+A line starting with
+.B /
+runs a command;
+.B //
+sends a literal slash.
+.TP
+.BR M\-Enter ", " C\-j
+Insert a newline.
+.TP
+.B Tab
+Complete user names and commands.
+.TP
+.B Up
+(empty composer) Select messages in the timeline.
+.TP
+.BR M\-p ", " M\-n
+Previous / next entry of the input history.
+.TP
+.B Esc
+Cancel a reply or edit.
+.PP
+Emacs editing:
+.BR C\-a ", " C\-e ", " C\-f ", " C\-b ", " M\-f ", " M\-b
+(motion),
+.BR C\-d ", " M\-d ", " C\-k ", " C\-u ", " C\-w
+(delete and kill),
+.BR M\-w ", " C\-y ", " M\-y
+(copy, yank, yank\-pop),
+.B C\-SPC
+(mark),
+.B C\-t
+(transpose),
+.BR M\-u ", " M\-l ", " M\-c
+(change case),
+.BR C\-/ ", " C\-_
+(undo).
+.SS Timeline (selected message)
+.TP
+.BR Up ", " Down ", " C\-p ", " C\-n
+Select older / newer message.
+.TP
+.B r
+Reply.
+.TP
+.B e
+Edit your message.
+.TP
+.BR t ", " +
+React with an emoji (with completion).
+.TP
+.BR 1 " ... " 8
+Quick reactions.
+.TP
+.BR Enter ", " o
+Open the attachment or link with the external viewer.
+.TP
+.B s
+Save the attachment to the download directory.
+.TP
+.BR y ", " M\-w
+Copy the message text (kill ring and clipboard).
+.TP
+.B d
+Delete the message.
+.TP
+.B i
+Show message details (sender, time, encryption).
+.TP
+.BR q ", " Esc
+Back to the composer.
+.SS C\-c prefix (works everywhere)
+.TP
+.BR "C\-c C\-r" ", " "C\-c C\-e"
+Reply to / edit the selected or last message.
+.TP
+.BR "C\-c C\-t" ", " "C\-c C\-d"
+React to / delete the selected message.
+.TP
+.BR "C\-c C\-o" ", " "C\-c C\-s"
+Open / save the selected or last attachment.
+.TP
+.B C\-c C\-u
+Upload a file.
+.TP
+.B C\-c C\-k
+Cancel reply or edit.
+.TP
+.BR "C\-c C\-v" ", " "C\-c C\-m"
+Verify this session / mark the room as read.
+.TP
+.BR "C\-c C\-p" ", " "C\-c C\-w"
+Start a voice / video call.
+.TP
+.BR "C\-c C\-z" ", " "C\-c C\-h"
+Mute or unmute the microphone / hang up.
+.SH SEARCH
+.B C\-r
+starts an incremental search backward through the messages of the
+current room,
+.B C\-s
+forward.
+Matches are selected while typing and highlighted; pressing
+.B C\-r
+or
+.B C\-s
+again moves to the next older or newer match, and
+.B C\-r C\-r
+repeats the last search.
+The search is case\-insensitive unless the query contains capital letters.
+.PP
+Encrypted rooms cannot be searched on the server, so
+.B iame
+searches locally and loads older history automatically until the
+beginning of the room is reached.
+.B Enter
+ends the search at the match (so it can be replied to or opened),
+.B C\-g
+cancels and returns to the previous position.
+.SH MOUSE
+Click a room to open it, click a message to select it, double\-click a
+message or click an image to open it.
+Right\-click a message or room for a context menu.
+The wheel scrolls; the divider between the panes can be dragged.
+A middle click in the composer yanks.
+.SH COMMANDS
+Commands are entered after
+.B M\-x
+or as
+.BI / command
+in the composer.
+Unique prefixes are accepted.
+.TP
+.BI join " #alias:server"
+Join a room.
+.TP
+.B leave
+Leave the current room.
+.TP
+.BI invite " @user:server"
+Invite a user.
+.TP
+.BI dm " @user:server"
+Open or create a direct chat.
+.TP
+.BI create " name"
+Create a new encrypted room.
+.TP
+.BR topic ", " name
+Set the topic or name of the room.
+.TP
+.BI upload " path"
+Send a file or image (Tab completes paths).
+.TP
+.BR me ", " plain
+Send an emote / a message without Markdown.
+.TP
+.BR react ", " reply ", " edit ", " delete ", " open ", " save
+Act on the selected message.
+.TP
+.BI search " [text]"
+Start an incremental search.
+.TP
+.BR accept ", " decline
+Accept or decline the invitation to the current room.
+.TP
+.BI verify " [@user:server]"
+Verify this session with one of your other devices (or verify another
+user) by comparing emojis.
+.TP
+.BI recover " [key]"
+Unlock the encrypted message history with your recovery key.
+.TP
+.B setup\-recovery
+Create a recovery key and key backup.
+.TP
+.B e2ee
+Show the encryption status of this session.
+.TP
+.BR call ", " videocall ", " answer ", " hangup ", " mute
+Voice and video calls.
+.TP
+.BR read ", " favourite ", " lowpriority
+Mark the room as read, toggle favourite or low priority.
+.TP
+.BR mouse ", " images ", " avatars ", " icons
+Toggle mouse support, image previews, avatars, emoji/text icons.
+.TP
+.B logout
+Log out and delete the local session.
+.TP
+.BR help ", " quit
+Show help, quit.
+.SH ENCRYPTION
+A new login is an unverified device and cannot read older encrypted
+messages.
+Either run
+.B M\-x verify
+and accept the request on another logged\-in client (choose
+verification by emoji), or run
+.B M\-x recover
+and enter your recovery key.
+.B M\-x setup\-recovery
+creates a recovery key if you do not have one.
+Keep it safe: the keys of this device are stored in the data directory
+(see
+.BR FILES )
+and are lost with it.
+.SH CALLS
+Voice and video calls work in direct chats with exactly one other person
+and use the Matrix VoIP protocol supported by Element Web and Element
+Desktop.
+Media is sent with GStreamer (Opus audio, VP8 video) and encrypted with
+DTLS\-SRTP; connections through NAT use the TURN server of the
+homeserver.
+Video opens an OpenGL window showing the other person with the own camera
+as picture\-in\-picture; closing it ends the call.
+The devices are configured with
+.BR audio_source ,
+.BR audio_sink ,
+.B video_source
+and
+.B video_sink
+(GStreamer element descriptions).
+Group calls (Element Call) are not supported.
+.SH CONFIGURATION
+The configuration file is created with defaults on the first start.
+.B iame \-\-print\-config
+shows all settings with explanations.
+Important ones:
+.TP
+.BR image_viewer ", " video_player ", " audio_player ", " file_opener
+Programs used to open attachments (the file is appended as argument).
+.TP
+.B image_protocol
+.IR auto ,
+.IR sixel ,
+.IR kitty ,
+.I iterm2
+or
+.IR halfblocks .
+.I auto
+asks the terminal whether it supports sixel graphics.
+.TP
+.B icons
+.I text
+uses only symbols found in ordinary monospace fonts,
+.I emoji
+uses emoji.
+.TP
+.BR avatars ", " image_previews ", " room_list_previews ", " mouse ", " notifications
+Turn features on or off.
+.SH TERMINAL SETUP
+In
+.BR xterm (1),
+set
+.B XTerm*metaSendsEscape: true
+so that the Meta key works, and
+.B XTerm*decTerminalID: vt340
+for sixel graphics (xterm must be built with sixel support).
+Without sixel, images are drawn with Unicode half blocks in true colour.
+.SH FILES
+.TP
+.I ~/.config/iame/config.toml
+Configuration file.
+.TP
+.I ~/.local/share/iame/<profile>/
+Session and encrypted SQLite store with the encryption keys of this
+device, input history.
+.TP
+.I ~/.cache/iame/<profile>/
+Logs and media opened with external programs.
+.TP
+.I ~/Downloads/iame/
+Saved attachments (see
+.BR download_dir ).
+.PP
+The XDG base directory variables are honoured.
+.SH ENVIRONMENT
+.TP
+.B IAME_LOG
+Log filter, e.g.
+.I debug
+or
+.IR iame=debug,warn .
+.SH EXIT STATUS
+0 on success, 1 on errors, 2 on invalid arguments.
+.SH SEE ALSO
+.BR xterm (1),
+.BR feh (1),
+.BR mpv (1),
+.BR gst\-launch\-1.0 (1)
+.SH AUTHOR
+Thomas Haschka.

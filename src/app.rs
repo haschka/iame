@@ -1,0 +1,2624 @@
+//! Application state and input handling.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use matrix_sdk::{
+    Client,
+    encryption::verification::{SasVerification, VerificationRequest},
+    ruma::{
+        OwnedEventId, OwnedRoomId, OwnedUserId, RoomOrAliasId, UserId,
+        api::client::receipt::create_receipt::v3::ReceiptType,
+        events::room::{
+            MediaSource,
+            message::{MessageType, RoomMessageEventContent, RoomMessageEventContentWithoutRelation},
+        },
+    },
+};
+use matrix_sdk_ui::{
+    Timeline,
+    eyeball_im::Vector,
+    timeline::{EventTimelineItem, TimelineEventItemId, TimelineItem, TimelineUniqueId},
+};
+use ratatui::layout::Rect;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::config::{Config, Paths};
+use crate::editor::{EditResult, Editor, KillRing};
+use crate::images::ImageCache;
+use crate::matrix::{self, AppEvent, RoomEntry, RoomKind, SyncStatus};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Focus {
+    Rooms,
+    Timeline,
+    Composer,
+}
+
+#[derive(Clone, Debug)]
+pub enum ComposeMode {
+    Normal,
+    Reply { event_id: OwnedEventId, who: String, snippet: String },
+    Edit { id: TimelineEventItemId, snippet: String },
+}
+
+pub struct RoomView {
+    pub timeline: Arc<Timeline>,
+    pub task: futures_util::future::AbortHandle,
+    pub items: Vector<Arc<TimelineItem>>,
+    /// Lines scrolled up from the bottom.
+    pub scroll: usize,
+    pub selected: Option<TimelineUniqueId>,
+    pub ensure_visible: bool,
+    pub paginating: bool,
+    pub at_start: bool,
+    pub last_read_sent: Option<OwnedEventId>,
+}
+
+impl Drop for RoomView {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl RoomView {
+    pub fn selected_index(&self) -> Option<usize> {
+        let sel = self.selected.as_ref()?;
+        self.items.iter().position(|i| i.unique_id() == sel)
+    }
+    pub fn event_indices(&self) -> Vec<usize> {
+        self.items.iter().enumerate().filter(|(_, i)| i.as_event().is_some()).map(|(n, _)| n).collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hit {
+    Room(OwnedRoomId),
+    RoomListArea,
+    TimelineItem(usize),
+    TimelineMedia(usize),
+    TimelineArea,
+    Composer,
+    Divider,
+    PopupItem(usize),
+    PopupArea,
+    InviteAccept,
+    InviteDecline,
+    CallMute,
+    CallHangup,
+    CallRoom,
+}
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    Reply,
+    Edit,
+    React,
+    QuickReact(String),
+    Delete,
+    Open,
+    Save,
+    Copy,
+    Details,
+    RoomOpen(OwnedRoomId),
+    RoomRead(OwnedRoomId),
+    RoomFavourite(OwnedRoomId),
+    RoomLowPriority(OwnedRoomId),
+    RoomLeave(OwnedRoomId),
+    Command(String),
+}
+
+pub struct MenuItem {
+    pub label: String,
+    pub action: Action,
+}
+
+pub enum Popup {
+    RoomSwitcher { editor: Editor, selected: usize },
+    Menu { x: u16, y: u16, items: Vec<MenuItem>, selected: usize, target: Option<TimelineUniqueId> },
+    Help { scroll: u16 },
+    Confirm { question: String, action: Action },
+    Info { title: String, text: String },
+    VerifyRequest { req: VerificationRequest, who: String },
+    VerifyEmoji { sas: SasVerification, emojis: Vec<(String, String)>, decimals: Option<(u16, u16, u16)> },
+    VerifyWaiting { text: String },
+    IncomingCall { who: String, video: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PromptKind {
+    Command,
+    React,
+    Recover,
+}
+
+pub struct Prompt {
+    pub kind: PromptKind,
+    pub label: String,
+    pub editor: Editor,
+    pub completions: Vec<String>,
+    pub comp_index: Option<usize>,
+}
+
+pub struct Status {
+    pub text: String,
+    pub error: bool,
+    pub at: Instant,
+}
+
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("help", "show key bindings and commands"),
+    ("join", "<#alias:server|!id> — join a room"),
+    ("leave", "leave the current room"),
+    ("invite", "<@user:server> — invite a user to this room"),
+    ("dm", "<@user:server> — open or create a direct chat"),
+    ("create", "<name> — create a new encrypted room"),
+    ("topic", "<text> — set the room topic"),
+    ("name", "<text> — rename the room"),
+    ("upload", "<path> — send a file or image"),
+    ("me", "<text> — send an emote"),
+    ("plain", "<text> — send without markdown"),
+    ("react", "<emoji> — react to the selected message"),
+    ("reply", "reply to the selected message"),
+    ("edit", "edit the selected (or your last) message"),
+    ("delete", "delete the selected message"),
+    ("open", "open the selected attachment externally"),
+    ("save", "download the selected attachment"),
+    ("accept", "accept the invite for this room"),
+    ("decline", "decline the invite for this room"),
+    ("search", "search messages in this room (C-s / C-r)"),
+    ("call", "start a voice call in this direct chat"),
+    ("videocall", "start a video call in this direct chat"),
+    ("hangup", "end / decline the current call"),
+    ("answer", "accept the incoming call (answer video for video)"),
+    ("mute", "mute / unmute the microphone during a call"),
+    ("verify", "[@user] — verify this session (or a user) with emoji"),
+    ("recover", "[recovery key] — unlock message history with your recovery key"),
+    ("setup-recovery", "create a recovery key / key backup"),
+    ("e2ee", "show encryption status of this session"),
+    ("read", "mark the current room as read"),
+    ("favourite", "toggle favourite for this room"),
+    ("lowpriority", "toggle low priority for this room"),
+    ("mouse", "toggle mouse support (F2)"),
+    ("images", "toggle inline image previews"),
+    ("avatars", "toggle avatars"),
+    ("icons", "switch between text and emoji icons"),
+    ("logout", "log out and delete local data"),
+    ("quit", "exit iame (C-x C-c)"),
+];
+
+pub const QUICK_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🎉", "😮", "😢", "🙏", "👀"];
+
+pub const REACTION_CHOICES: &[(&str, &str)] = &[
+    ("👍", "thumbsup +1 yes"),
+    ("👎", "thumbsdown -1 no"),
+    ("❤️", "heart love"),
+    ("😂", "joy laugh lol"),
+    ("😄", "smile happy"),
+    ("🎉", "tada party celebrate"),
+    ("😮", "wow surprised"),
+    ("😢", "cry sad"),
+    ("🙏", "pray thanks please"),
+    ("👀", "eyes look"),
+    ("🔥", "fire lit"),
+    ("✅", "check done ok"),
+    ("❌", "x cross no"),
+    ("🤔", "thinking hmm"),
+    ("👏", "clap applause"),
+    ("🚀", "rocket ship launch"),
+    ("💯", "100 hundred"),
+    ("😅", "sweat smile"),
+    ("🙈", "see no evil monkey"),
+    ("☕", "coffee"),
+];
+
+pub struct App {
+    pub client: Client,
+    pub cfg: Config,
+    pub paths: Paths,
+    pub tx: UnboundedSender<AppEvent>,
+    pub me: OwnedUserId,
+    pub rooms: Vec<RoomEntry>,
+    pub room_cursor: Option<OwnedRoomId>,
+    pub room_scroll: usize,
+    pub current: Option<OwnedRoomId>,
+    pub views: HashMap<OwnedRoomId, RoomView>,
+    pub focus: Focus,
+    pub composer: Editor,
+    pub mode: ComposeMode,
+    pub drafts: HashMap<OwnedRoomId, (String, ComposeMode)>,
+    pub kill_ring: KillRing,
+    pub history: Vec<String>,
+    pub hist_pos: Option<usize>,
+    pub hist_saved: String,
+    pub prefix: Option<char>,
+    pub popup: Option<Popup>,
+    pub prompt: Option<Prompt>,
+    pub status: Option<Status>,
+    pub sync: SyncStatus,
+    pub e2ee: String,
+    pub typing: HashMap<OwnedRoomId, (Vec<String>, Instant)>,
+    pub images: ImageCache,
+    pub image_sources: HashMap<String, (MediaSource, Option<(u32, u32)>)>,
+    pub hits: Vec<(Rect, Hit)>,
+    pub mouse_enabled: bool,
+    pub mouse_changed: bool,
+    pub dragging_divider: bool,
+    pub last_click: Option<(Instant, Hit)>,
+    pub quit: bool,
+    pub terminal_focused: bool,
+    pub typing_sent: Option<Instant>,
+    pub want_paginate: Option<OwnedRoomId>,
+    pub clear_screen: bool,
+    pub composer_width: usize,
+    pub room_list_width: u16,
+    pub verified: Option<bool>,
+    pub opening: Vec<OwnedRoomId>,
+    pub call: Option<crate::call::Call>,
+    pub isearch: Option<crate::search::ISearch>,
+    pub last_search: String,
+}
+
+fn is_ctrl(k: &KeyEvent, c: char) -> bool {
+    k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char(c)
+}
+fn is_alt(k: &KeyEvent, c: char) -> bool {
+    k.modifiers.contains(KeyModifiers::ALT) && k.code == KeyCode::Char(c)
+}
+fn is_plain(k: &KeyEvent) -> bool {
+    !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// Text content of a timeline event, if any.
+pub fn item_body(ev: &EventTimelineItem) -> Option<String> {
+    let msg = ev.content().as_message()?;
+    Some(msg.body().to_string())
+}
+
+/// Media source & filename for an event with an attachment.
+pub fn item_media(ev: &EventTimelineItem) -> Option<(MediaSource, String, MediaKind)> {
+    let msg = ev.content().as_message()?;
+    match msg.msgtype() {
+        MessageType::Image(c) => Some((c.source.clone(), c.filename().to_string(), MediaKind::Image)),
+        MessageType::Video(c) => Some((c.source.clone(), c.filename().to_string(), MediaKind::Video)),
+        MessageType::Audio(c) => Some((c.source.clone(), c.filename().to_string(), MediaKind::Audio)),
+        MessageType::File(c) => Some((c.source.clone(), c.filename().to_string(), MediaKind::File)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MediaKind {
+    Image,
+    Video,
+    Audio,
+    File,
+}
+
+pub fn sender_name(ev: &EventTimelineItem) -> String {
+    use matrix_sdk_ui::timeline::TimelineDetails;
+    match ev.sender_profile() {
+        TimelineDetails::Ready(p) => {
+            p.display_name.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| ev.sender().localpart().to_string())
+        }
+        _ => ev.sender().localpart().to_string(),
+    }
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// Copy text to the system clipboard using OSC 52 (works in most modern
+/// terminals, also over SSH), and also try wl-copy / xclip.
+fn copy_to_clipboard(text: &str) {
+    use std::io::Write;
+    let seq = format!("\x1b]52;c;{}\x07", base64(text.as_bytes()));
+    let mut out = std::io::stdout();
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
+    for (prog, args) in [("wl-copy", vec![]), ("xclip", vec!["-selection", "clipboard"])] {
+        if let Ok(mut child) = std::process::Command::new(prog)
+            .args(&args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            break;
+        }
+    }
+}
+
+pub fn fuzzy_score(needle: &str, hay: &str) -> Option<i64> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let hay_l = hay.to_lowercase();
+    let needle_l = needle.to_lowercase();
+    if let Some(pos) = hay_l.find(&needle_l) {
+        return Some(1000 - pos as i64 * 2 - hay.len() as i64 / 4);
+    }
+    let mut score = 0i64;
+    let mut it = hay_l.chars().enumerate();
+    let mut last = None;
+    for nc in needle_l.chars() {
+        loop {
+            let (i, hc) = it.next()?;
+            if hc == nc {
+                if let Some(l) = last
+                    && i == l + 1
+                {
+                    score += 5;
+                }
+                last = Some(i);
+                score += 1;
+                break;
+            }
+        }
+    }
+    Some(score)
+}
+
+impl App {
+    pub fn new(client: Client, cfg: Config, paths: Paths, tx: UnboundedSender<AppEvent>, images: ImageCache) -> Self {
+        let me = client.user_id().expect("logged in").to_owned();
+        let mut composer = Editor::new();
+        composer.multiline = true;
+        let mouse_enabled = cfg.mouse;
+        let room_list_width = cfg.room_list_width;
+        let history = std::fs::read_to_string(paths.data_dir.join("history"))
+            .map(|s| s.lines().map(|l| l.replace("\\n", "\n")).collect())
+            .unwrap_or_default();
+        Self {
+            client,
+            cfg,
+            paths,
+            tx,
+            me,
+            rooms: Vec::new(),
+            room_cursor: None,
+            room_scroll: 0,
+            current: None,
+            views: HashMap::new(),
+            focus: Focus::Composer,
+            composer,
+            mode: ComposeMode::Normal,
+            drafts: HashMap::new(),
+            kill_ring: KillRing::default(),
+            history,
+            hist_pos: None,
+            hist_saved: String::new(),
+            prefix: None,
+            popup: None,
+            prompt: None,
+            status: None,
+            sync: SyncStatus::Connecting,
+            e2ee: "unknown".into(),
+            typing: HashMap::new(),
+            images,
+            image_sources: HashMap::new(),
+            hits: Vec::new(),
+            mouse_enabled,
+            mouse_changed: false,
+            dragging_divider: false,
+            last_click: None,
+            quit: false,
+            terminal_focused: true,
+            typing_sent: None,
+            want_paginate: None,
+            clear_screen: false,
+            composer_width: 40,
+            room_list_width,
+            verified: None,
+            opening: Vec::new(),
+            call: None,
+            isearch: None,
+            last_search: String::new(),
+        }
+    }
+
+    pub fn info(&mut self, s: impl Into<String>) {
+        self.status = Some(Status { text: s.into(), error: false, at: Instant::now() });
+    }
+
+    pub fn error(&mut self, s: impl Into<String>) {
+        self.status = Some(Status { text: s.into(), error: true, at: Instant::now() });
+    }
+
+    fn save_history(&self) {
+        let start = self.history.len().saturating_sub(500);
+        let text: Vec<String> = self.history[start..].iter().map(|l| l.replace('\n', "\\n")).collect();
+        let _ = std::fs::write(self.paths.data_dir.join("history"), text.join("\n"));
+    }
+
+    // ------------------------------------------------------------------
+    // Matrix events
+
+    pub fn on_app_event(&mut self, ev: AppEvent) {
+        match ev {
+            AppEvent::Rooms(rooms) => {
+                self.rooms = rooms;
+                if let Some(c) = self.current.clone() {
+                    self.ensure_timeline(&c);
+                }
+                if self.room_cursor.is_none() {
+                    self.room_cursor = self.rooms.first().map(|r| r.id.clone());
+                }
+                if self.current.is_none() && !self.rooms.is_empty() {
+                    let first =
+                        self.rooms.iter().find(|r| r.kind != RoomKind::Invite).unwrap_or(&self.rooms[0]).id.clone();
+                    self.open_room(first);
+                }
+            }
+            AppEvent::SyncState(s) => self.sync = s,
+            AppEvent::TimelineReady(rid, tl, items, task) => {
+                if self.views.contains_key(&rid) {
+                    task.abort();
+                    return;
+                }
+                self.opening.retain(|r| r != &rid);
+                let view = RoomView {
+                    timeline: tl.clone(),
+                    task,
+                    items,
+                    scroll: 0,
+                    selected: None,
+                    ensure_visible: false,
+                    paginating: true,
+                    at_start: false,
+                    last_read_sent: None,
+                };
+                self.views.insert(rid.clone(), view);
+                // load member profiles (names, avatars) for the senders
+                {
+                    let tl = tl.clone();
+                    tokio::spawn(async move { tl.fetch_members().await });
+                }
+                matrix::paginate(tl, rid, 40, self.tx.clone());
+            }
+            AppEvent::TimelineDiff(rid, diffs) => {
+                if let Some(v) = self.views.get_mut(&rid) {
+                    // Any change may come with a gap in the history (e.g. after a
+                    // burst of messages), so "everything loaded" is only trusted
+                    // until the next change; the SDK answers instantly if it is
+                    // really at the start.
+                    if !diffs.is_empty() {
+                        v.at_start = false;
+                    }
+                    for d in diffs {
+                        d.apply(&mut v.items);
+                    }
+                    if self.current.as_ref() == Some(&rid) {
+                        self.isearch_on_more(false);
+                    }
+                }
+            }
+            AppEvent::PaginationDone(rid, at_start) => {
+                if let Some(v) = self.views.get_mut(&rid) {
+                    v.paginating = false;
+                    v.at_start = at_start;
+                }
+                if self.current.as_ref() == Some(&rid) {
+                    self.isearch_on_more(at_start);
+                }
+            }
+            AppEvent::Image(key, img) => self.images.insert(key, img),
+            AppEvent::Status(s) => {
+                tracing::info!("status: {s}");
+                self.info(s)
+            }
+            AppEvent::Error(s) => {
+                tracing::warn!("error: {s}");
+                self.error(s)
+            }
+            AppEvent::Typing(rid, names) => {
+                self.typing.insert(rid, (names, Instant::now()));
+            }
+            AppEvent::VerificationRequest(req) => {
+                let who = if req.is_self_verification() {
+                    "another of your sessions".to_string()
+                } else {
+                    req.other_user_id().to_string()
+                };
+                if req.we_started() {
+                    return;
+                }
+                self.popup = Some(Popup::VerifyRequest { req, who });
+            }
+            AppEvent::SasEmojis(sas, emojis, decimals) => {
+                self.popup = Some(Popup::VerifyEmoji { sas, emojis, decimals });
+            }
+            AppEvent::VerificationDone(msg) => {
+                self.popup = Some(Popup::Info { title: "✔ Verified".into(), text: msg.clone() });
+                self.info(msg);
+                self.refresh_verified();
+            }
+            AppEvent::VerificationCancelled(reason) => {
+                if matches!(
+                    self.popup,
+                    Some(Popup::VerifyEmoji { .. } | Popup::VerifyRequest { .. } | Popup::VerifyWaiting { .. })
+                ) {
+                    self.popup = None;
+                }
+                self.error(format!("Verification cancelled: {reason}"));
+            }
+            AppEvent::E2eeState(s) => {
+                self.e2ee = s;
+                self.refresh_verified();
+            }
+            AppEvent::Verified(v) => self.verified = Some(v),
+            AppEvent::Info(title, text) => self.popup = Some(Popup::Info { title, text }),
+            AppEvent::RecoveryKey(key) => {
+                self.popup = Some(Popup::Info {
+                    title: "Your recovery key".into(),
+                    text: format!(
+                        "Store this key somewhere safe (password manager).\nYou need it to read encrypted history on new devices:\n\n{key}\n\nIt was also copied to the clipboard."
+                    ),
+                });
+                copy_to_clipboard(&key);
+            }
+            AppEvent::OpenRoom(rid) => self.open_room(rid),
+            AppEvent::CallSignal(sig) => self.on_call_signal(sig),
+            AppEvent::CallMedia(id, ev) => self.on_call_media(id, ev),
+            AppEvent::CallReady(id, peer, ice) => self.on_call_ready(id, peer, ice),
+            AppEvent::LoggedOut => self.quit = true,
+        }
+    }
+
+    pub fn refresh_verified(&self) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            if let Ok(Some(dev)) = client.encryption().get_own_device().await {
+                let v = dev.is_cross_signed_by_owner();
+                let _ = tx.send(AppEvent::Verified(v));
+            }
+        });
+    }
+
+    pub fn tick(&mut self) {
+        // expire typing notices
+        self.typing.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(30));
+        // stop typing after inactivity
+        if let Some(t) = self.typing_sent
+            && t.elapsed() > Duration::from_secs(5)
+        {
+            self.send_typing(false);
+        }
+        if let Some(s) = &self.status {
+            let ttl = if s.error { 10 } else { 5 };
+            if s.at.elapsed() > Duration::from_secs(ttl) {
+                self.status = None;
+            }
+        }
+        self.maybe_mark_read();
+        self.call_tick();
+    }
+
+    fn maybe_mark_read(&mut self) {
+        if !self.cfg.send_read_receipts || !self.terminal_focused {
+            return;
+        }
+        let Some(rid) = self.current.clone() else { return };
+        let Some(v) = self.views.get_mut(&rid) else { return };
+        if v.scroll != 0 {
+            return;
+        }
+        let latest = v.items.iter().rev().find_map(|i| i.as_event().and_then(|e| e.event_id().map(|x| x.to_owned())));
+        if latest.is_some() && latest != v.last_read_sent {
+            v.last_read_sent = latest;
+            let tl = v.timeline.clone();
+            let has_unread = self.rooms.iter().any(|r| r.id == rid && (r.unread > 0 || r.marked_unread));
+            tokio::spawn(async move {
+                let _ = tl.mark_as_read(ReceiptType::Read).await;
+                if has_unread {
+                    let _ = tl.room().set_unread_flag(false).await;
+                }
+            });
+        }
+    }
+
+    fn send_typing(&mut self, typing: bool) {
+        if !self.cfg.send_typing {
+            return;
+        }
+        let Some(room) = self.current.as_ref().and_then(|r| self.client.get_room(r)) else { return };
+        if typing {
+            if let Some(t) = self.typing_sent
+                && t.elapsed() < Duration::from_secs(3)
+            {
+                return;
+            }
+            self.typing_sent = Some(Instant::now());
+        } else {
+            if self.typing_sent.is_none() {
+                return;
+            }
+            self.typing_sent = None;
+        }
+        tokio::spawn(async move {
+            let _ = room.typing_notice(typing).await;
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Rooms
+
+    pub fn room_index(&self, id: &OwnedRoomId) -> Option<usize> {
+        self.rooms.iter().position(|r| &r.id == id)
+    }
+
+    pub fn current_entry(&self) -> Option<&RoomEntry> {
+        let c = self.current.as_ref()?;
+        self.rooms.iter().find(|r| &r.id == c)
+    }
+
+    pub fn open_room(&mut self, rid: OwnedRoomId) {
+        if self.current.as_ref() != Some(&rid) {
+            self.isearch = None;
+        }
+        self.room_cursor = Some(rid.clone());
+        if self.current.as_ref() != Some(&rid) {
+            // save draft, move the read marker of the room we leave
+            if let Some(cur) = self.current.take() {
+                if self.cfg.send_read_receipts
+                    && let Some(v) = self.views.get(&cur)
+                    && v.scroll == 0
+                {
+                    let tl = v.timeline.clone();
+                    tokio::spawn(async move {
+                        let _ = tl.mark_as_read(ReceiptType::FullyRead).await;
+                    });
+                }
+                let text = self.composer.take();
+                let mode = std::mem::replace(&mut self.mode, ComposeMode::Normal);
+                self.send_typing(false);
+                if !text.is_empty() || !matches!(mode, ComposeMode::Normal) {
+                    self.drafts.insert(cur, (text, mode));
+                }
+            }
+            if let Some((text, mode)) = self.drafts.remove(&rid) {
+                self.composer.set_text(&text);
+                self.mode = mode;
+            }
+            self.current = Some(rid.clone());
+            self.hist_pos = None;
+            let is_invite = self.rooms.iter().any(|r| r.id == rid && r.kind == RoomKind::Invite);
+            if is_invite {
+                self.focus = Focus::Timeline;
+            } else if self.focus == Focus::Timeline {
+                self.focus = Focus::Composer;
+            }
+        }
+        self.ensure_timeline(&rid);
+    }
+
+    /// Start building the timeline for a joined room if not done yet.
+    pub fn ensure_timeline(&mut self, rid: &OwnedRoomId) {
+        if self.views.contains_key(rid) || self.opening.contains(rid) {
+            return;
+        }
+        if self.rooms.iter().any(|r| &r.id == rid && r.kind == RoomKind::Invite) {
+            return;
+        }
+        let Some(room) = self.client.get_room(rid) else { return };
+        if room.state() != matrix_sdk::RoomState::Joined {
+            return;
+        }
+        let tx = self.tx.clone();
+        self.opening.push(rid.clone());
+        tokio::spawn(async move {
+            if let Err(e) = matrix::open_timeline(room, tx.clone()).await {
+                let _ = tx.send(AppEvent::Error(format!("Could not open room: {e}")));
+            }
+        });
+    }
+
+    fn move_room(&mut self, delta: i64) {
+        if self.rooms.is_empty() {
+            return;
+        }
+        let cur = self.current.as_ref().and_then(|c| self.room_index(c)).unwrap_or(0) as i64;
+        let n = self.rooms.len() as i64;
+        let next = ((cur + delta) % n + n) % n;
+        let id = self.rooms[next as usize].id.clone();
+        self.open_room(id);
+    }
+
+    fn move_room_cursor(&mut self, delta: i64) {
+        if self.rooms.is_empty() {
+            return;
+        }
+        let cur = self.room_cursor.as_ref().and_then(|c| self.room_index(c)).unwrap_or(0) as i64;
+        let next = (cur + delta).clamp(0, self.rooms.len() as i64 - 1);
+        self.room_cursor = Some(self.rooms[next as usize].id.clone());
+    }
+
+    pub fn view(&self) -> Option<&RoomView> {
+        self.views.get(self.current.as_ref()?)
+    }
+
+    pub fn view_mut(&mut self) -> Option<&mut RoomView> {
+        let c = self.current.clone()?;
+        self.views.get_mut(&c)
+    }
+
+    pub fn selected_event(&self) -> Option<EventTimelineItem> {
+        let v = self.view()?;
+        let idx = v.selected_index()?;
+        v.items.get(idx)?.as_event().cloned()
+    }
+
+    fn select_relative(&mut self, delta: i64) {
+        let Some(v) = self.view_mut() else { return };
+        let evs = v.event_indices();
+        if evs.is_empty() {
+            return;
+        }
+        let pos = v.selected_index().and_then(|i| evs.iter().position(|&e| e == i));
+        let new = match pos {
+            None => evs.len() as i64 - 1,
+            Some(p) => p as i64 + delta,
+        };
+        if new >= evs.len() as i64 {
+            v.selected = None;
+            v.scroll = 0;
+            self.focus = Focus::Composer;
+            return;
+        }
+        let new = new.clamp(0, evs.len() as i64 - 1) as usize;
+        if new == 0 && !v.at_start && !v.paginating {
+            self.want_paginate = self.current.clone();
+        }
+        let v = self.view_mut().unwrap();
+        v.selected = Some(v.items[evs[new]].unique_id().clone());
+        v.ensure_visible = true;
+    }
+
+    fn select_last(&mut self) {
+        if let Some(v) = self.view_mut() {
+            v.selected = None;
+        }
+        self.focus = Focus::Timeline;
+        self.select_relative(0);
+    }
+
+    fn scroll_timeline(&mut self, delta: i64) {
+        let Some(v) = self.view_mut() else { return };
+        let s = (v.scroll as i64 + delta).max(0);
+        v.scroll = s as usize;
+    }
+
+    fn page_height(&self) -> i64 {
+        crossterm::terminal::size().map(|(_, h)| h as i64 - 8).unwrap_or(20).max(3)
+    }
+
+    // ------------------------------------------------------------------
+    // Keys
+
+    pub fn on_key(&mut self, key: KeyEvent) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        // Popups first
+        if self.popup.is_some() {
+            self.popup_key(key);
+            return;
+        }
+        // Incremental search
+        if self.isearch.is_some() && self.isearch_key(key) {
+            return;
+        }
+        // Minibuffer prompt
+        if self.prompt.is_some() {
+            self.prompt_key(key);
+            return;
+        }
+        // Prefix keys
+        if let Some(p) = self.prefix.take() {
+            self.prefixed_key(p, key);
+            return;
+        }
+        if is_ctrl(&key, 'x') {
+            self.prefix = Some('x');
+            self.info("C-x-");
+            return;
+        }
+        if is_ctrl(&key, 'c') {
+            self.prefix = Some('c');
+            self.info("C-c-");
+            return;
+        }
+        // Global keys
+        match key.code {
+            KeyCode::F(1) => {
+                self.popup = Some(Popup::Help { scroll: 0 });
+                return;
+            }
+            KeyCode::F(2) => {
+                self.toggle_mouse();
+                return;
+            }
+            KeyCode::PageUp => {
+                let h = self.page_height();
+                self.scroll_timeline(h);
+                return;
+            }
+            KeyCode::PageDown => {
+                let h = self.page_height();
+                self.scroll_timeline(-h);
+                return;
+            }
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.move_room(-1);
+                return;
+            }
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.move_room(1);
+                return;
+            }
+            KeyCode::BackTab => {
+                self.cycle_focus(-1);
+                return;
+            }
+            _ => {}
+        }
+        if is_alt(&key, 'x') {
+            self.open_prompt(PromptKind::Command, "M-x ", "");
+            return;
+        }
+        if is_ctrl(&key, 'q') {
+            self.quit = true;
+            return;
+        }
+        if is_ctrl(&key, 's') || is_ctrl(&key, 'r') {
+            self.start_isearch(is_ctrl(&key, 'r'));
+            return;
+        }
+        if is_ctrl(&key, 'l') {
+            self.clear_screen = true;
+            if let Some(v) = self.view_mut() {
+                v.scroll = 0;
+                v.selected = None;
+            }
+            return;
+        }
+        if is_alt(&key, 'v') {
+            let h = self.page_height();
+            self.scroll_timeline(h);
+            return;
+        }
+        if is_ctrl(&key, 'v') {
+            let h = self.page_height();
+            self.scroll_timeline(-h);
+            return;
+        }
+        if let KeyCode::Char(c) = key.code
+            && key.modifiers.contains(KeyModifiers::ALT)
+            && c.is_ascii_digit()
+            && c != '0'
+        {
+            let n = c.to_digit(10).unwrap() as usize - 1;
+            if let Some(r) = self.rooms.get(n) {
+                let id = r.id.clone();
+                self.open_room(id);
+            }
+            return;
+        }
+        match self.focus {
+            Focus::Composer => self.composer_key(key),
+            Focus::Timeline => self.timeline_key(key),
+            Focus::Rooms => self.rooms_key(key),
+        }
+    }
+
+    fn cycle_focus(&mut self, dir: i32) {
+        let order = [Focus::Rooms, Focus::Timeline, Focus::Composer];
+        let i = order.iter().position(|f| *f == self.focus).unwrap_or(2) as i32;
+        let n = ((i + dir) % 3 + 3) % 3;
+        self.focus = order[n as usize];
+        if self.focus == Focus::Timeline
+            && let Some(v) = self.view()
+            && v.selected.is_none()
+        {
+            self.select_relative(0);
+        }
+        if self.focus == Focus::Rooms && self.room_cursor.is_none() {
+            self.room_cursor = self.current.clone();
+        }
+    }
+
+    fn prefixed_key(&mut self, p: char, key: KeyEvent) {
+        self.status = None;
+        match p {
+            'x' => match key.code {
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
+                KeyCode::Char('o') => self.cycle_focus(1),
+                KeyCode::Char('b') => self.open_switcher(),
+                KeyCode::Char('k') => self.confirm_leave(),
+                KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.open_prompt(PromptKind::Command, "M-x ", "upload ~/")
+                }
+                KeyCode::Char('u') => {
+                    self.composer
+                        .handle_key(KeyEvent::new(KeyCode::Char('_'), KeyModifiers::CONTROL), &mut self.kill_ring);
+                }
+                KeyCode::Char('h') => {
+                    // select all (mark whole buffer)
+                    self.composer.select_all();
+                }
+                _ => self.info(format!("C-x {} is undefined", key_name(&key))),
+            },
+            'c' => {
+                let k = match key.code {
+                    KeyCode::Char(c) => c,
+                    _ => '\0',
+                };
+                match k {
+                    'r' => self.cmd_reply(),
+                    'e' => self.cmd_edit(),
+                    'o' => self.cmd_open(true),
+                    's' => self.cmd_open(false),
+                    'u' => self.open_prompt(PromptKind::Command, "M-x ", "upload ~/"),
+                    'k' => {
+                        self.mode = ComposeMode::Normal;
+                        self.info("Cancelled reply/edit");
+                    }
+                    'd' => self.cmd_delete(),
+                    't' => self.open_react_prompt(),
+                    'v' => self.run_command("verify"),
+                    'p' => self.start_call(false),
+                    'w' => self.start_call(true),
+                    'h' => self.run_command("hangup"),
+                    'z' => self.toggle_mute(),
+                    'm' => self.run_command("read"),
+                    _ => self.info(format!("C-c {} is undefined", key_name(&key))),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn composer_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        // invite rooms have no composer
+        if self.current_entry().map(|r| r.kind == RoomKind::Invite).unwrap_or(false) {
+            self.timeline_key(key);
+            return;
+        }
+        match key.code {
+            KeyCode::Enter if !alt && !shift => {
+                self.submit();
+                return;
+            }
+            KeyCode::Char('m') if ctrl => {
+                self.submit();
+                return;
+            }
+            KeyCode::Tab => {
+                if self.composer.is_empty() || self.current.is_none() {
+                    self.cycle_focus(1);
+                } else {
+                    self.complete_composer();
+                }
+                return;
+            }
+            KeyCode::Esc => {
+                if !matches!(self.mode, ComposeMode::Normal) {
+                    self.mode = ComposeMode::Normal;
+                    self.info("Cancelled");
+                }
+                return;
+            }
+            KeyCode::Char('g') if ctrl && !self.composer.mark_active() => {
+                self.mode = ComposeMode::Normal;
+                if let Some(v) = self.view_mut() {
+                    v.selected = None;
+                    v.scroll = 0;
+                }
+                self.info("Quit");
+                return;
+            }
+            KeyCode::Char('p') if alt => {
+                self.history_move(-1);
+                return;
+            }
+            KeyCode::Char('n') if alt => {
+                self.history_move(1);
+                return;
+            }
+            KeyCode::Char('<') if alt && self.composer.is_empty() => {
+                if let Some(v) = self.view_mut() {
+                    v.scroll = usize::MAX / 2;
+                }
+                self.want_paginate = self.current.clone();
+                return;
+            }
+            KeyCode::Char('>') if alt && self.composer.is_empty() => {
+                if let Some(v) = self.view_mut() {
+                    v.scroll = 0;
+                }
+                return;
+            }
+            _ => {}
+        }
+        let before = self.composer.text().len();
+        match self.composer.handle_key(key, &mut self.kill_ring) {
+            EditResult::HistoryPrev => {
+                if self.composer.is_empty() || self.hist_pos.is_some() {
+                    if self.composer.is_empty() && self.hist_pos.is_none() {
+                        self.select_last();
+                    } else {
+                        self.history_move(-1);
+                    }
+                } else {
+                    self.select_last();
+                }
+            }
+            EditResult::HistoryNext => {
+                if self.hist_pos.is_some() {
+                    self.history_move(1);
+                }
+            }
+            EditResult::Handled => {
+                if self.composer.text().len() != before {
+                    let t = self.composer.text();
+                    if !t.is_empty() && !t.starts_with('/') {
+                        self.send_typing(true);
+                    } else if t.is_empty() {
+                        self.send_typing(false);
+                    }
+                }
+            }
+            EditResult::Ignored => {}
+        }
+    }
+
+    fn history_move(&mut self, dir: i64) {
+        if self.history.is_empty() {
+            return;
+        }
+        let n = self.history.len() as i64;
+        let pos = match self.hist_pos {
+            None => {
+                if dir > 0 {
+                    return;
+                }
+                self.hist_saved = self.composer.text().to_string();
+                n - 1
+            }
+            Some(p) => p as i64 + dir,
+        };
+        if pos >= n {
+            self.hist_pos = None;
+            let s = self.hist_saved.clone();
+            self.composer.set_text(&s);
+            return;
+        }
+        let pos = pos.max(0) as usize;
+        self.hist_pos = Some(pos);
+        let t = self.history[pos].clone();
+        self.composer.set_text(&t);
+    }
+
+    fn complete_composer(&mut self) {
+        let text = self.composer.text().to_string();
+        let cur = self.composer.cursor();
+        let before = &text[..cur];
+        // command completion
+        if before.starts_with('/') && !before.contains(' ') {
+            let partial = &before[1..];
+            let matches: Vec<&str> = COMMANDS.iter().map(|(c, _)| *c).filter(|c| c.starts_with(partial)).collect();
+            if matches.len() == 1 {
+                self.composer.set_text(&format!("/{} {}", matches[0], &text[cur..]));
+            } else if !matches.is_empty() {
+                self.info(matches.join("  "));
+            }
+            return;
+        }
+        // nick completion: complete the word before the cursor against
+        // room members seen in the timeline.
+        let word_start = before.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+        let word = &before[word_start..];
+        if word.is_empty() {
+            return;
+        }
+        let w = word.trim_start_matches('@').to_lowercase();
+        let mut names: Vec<(String, String)> = Vec::new();
+        if let Some(v) = self.view() {
+            for it in v.items.iter().rev() {
+                if let Some(ev) = it.as_event() {
+                    let name = sender_name(ev);
+                    if !names.iter().any(|(n, _)| n == &name) {
+                        names.push((name, ev.sender().to_string()));
+                    }
+                }
+            }
+        }
+        let cands: Vec<&(String, String)> = names
+            .iter()
+            .filter(|(n, uid)| n.to_lowercase().starts_with(&w) || uid[1..].to_lowercase().starts_with(&w))
+            .collect();
+        if cands.is_empty() {
+            return;
+        }
+        if cands.len() > 1 {
+            self.info(cands.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join("  "));
+        }
+        let (name, _) = cands[0];
+        let suffix = if word_start == 0 { ": " } else { " " };
+        let new = format!("{}{}{}{}", &text[..word_start], name, suffix, &text[cur..]);
+        let new_cursor = word_start + name.len() + suffix.len();
+        self.composer.set_text(&new);
+        // move cursor to after completion
+        let back = new.len() - new_cursor;
+        for _ in 0..new[new_cursor..].chars().count() {
+            self.composer.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), &mut self.kill_ring);
+        }
+        let _ = back;
+    }
+
+    fn timeline_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // invites
+        if self.current_entry().map(|r| r.kind == RoomKind::Invite).unwrap_or(false) {
+            match key.code {
+                KeyCode::Char('a') | KeyCode::Enter => self.run_command("accept"),
+                KeyCode::Char('d') => self.run_command("decline"),
+                KeyCode::Tab => self.cycle_focus(1),
+                _ => {}
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => self.select_relative(-1),
+            KeyCode::Char('p') if ctrl => self.select_relative(-1),
+            KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => self.select_relative(1),
+            KeyCode::Char('n') if ctrl => self.select_relative(1),
+            KeyCode::Home => {
+                if let Some(v) = self.view_mut() {
+                    v.selected = None;
+                    v.scroll = usize::MAX / 2;
+                }
+                self.want_paginate = self.current.clone();
+            }
+            KeyCode::Char('<') if alt => {
+                if let Some(v) = self.view_mut() {
+                    v.selected = None;
+                    v.scroll = usize::MAX / 2;
+                }
+                self.want_paginate = self.current.clone();
+            }
+            KeyCode::End => self.select_last(),
+            KeyCode::Char('>') if alt => self.select_last(),
+            KeyCode::Tab => self.cycle_focus(1),
+            KeyCode::Esc | KeyCode::Char('q') => self.leave_timeline(),
+            KeyCode::Char('g') if ctrl => self.leave_timeline(),
+            KeyCode::Enter | KeyCode::Char('o') if !ctrl && !alt => self.cmd_open(true),
+            KeyCode::Char('s') if !ctrl && !alt => self.cmd_open(false),
+            KeyCode::Char('r') if !ctrl && !alt => self.cmd_reply(),
+            KeyCode::Char('e') if !ctrl && !alt => self.cmd_edit(),
+            KeyCode::Char('d') | KeyCode::Delete if !ctrl && !alt => self.cmd_delete(),
+            KeyCode::Char('+') | KeyCode::Char('t') if !ctrl && !alt => self.open_react_prompt(),
+            KeyCode::Char('y') if !ctrl && !alt => self.cmd_copy(),
+            KeyCode::Char('w') if alt => self.cmd_copy(),
+            KeyCode::Char('i') if !ctrl && !alt => self.cmd_details(),
+            KeyCode::Char(c) if is_plain(&key) && c.is_ascii_digit() && c != '0' => {
+                let idx = c.to_digit(10).unwrap() as usize - 1;
+                if let Some(r) = QUICK_REACTIONS.get(idx) {
+                    self.react(r.to_string());
+                }
+            }
+            KeyCode::Char(_) if is_plain(&key) => {
+                // start typing: jump to the composer
+                self.leave_timeline();
+                self.composer_key(key);
+            }
+            _ => {}
+        }
+    }
+
+    fn leave_timeline(&mut self) {
+        if let Some(v) = self.view_mut() {
+            v.selected = None;
+        }
+        self.focus = Focus::Composer;
+    }
+
+    fn rooms_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => self.move_room_cursor(-1),
+            KeyCode::Char('p') if ctrl => self.move_room_cursor(-1),
+            KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => self.move_room_cursor(1),
+            KeyCode::Char('n') if ctrl => self.move_room_cursor(1),
+            KeyCode::Char('<') if alt => self.move_room_cursor(-100000),
+            KeyCode::Home => self.move_room_cursor(-100000),
+            KeyCode::Char('>') if alt => self.move_room_cursor(100000),
+            KeyCode::End => self.move_room_cursor(100000),
+            KeyCode::Enter | KeyCode::Right => {
+                if let Some(id) = self.room_cursor.clone() {
+                    self.open_room(id);
+                    if self.focus == Focus::Rooms {
+                        self.focus = Focus::Composer;
+                    }
+                }
+            }
+            KeyCode::Tab => self.cycle_focus(1),
+            KeyCode::Esc | KeyCode::Char('q') => self.focus = Focus::Composer,
+            KeyCode::Char('g') if ctrl => self.focus = Focus::Composer,
+            KeyCode::Char('/') | KeyCode::Char('s') if !alt => self.open_switcher(),
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Prompts
+
+    pub fn open_prompt(&mut self, kind: PromptKind, label: &str, initial: &str) {
+        let mut editor = Editor::new();
+        editor.multiline = false;
+        editor.masked = kind == PromptKind::Recover;
+        editor.set_text(initial);
+        self.prompt = Some(Prompt { kind, label: label.into(), editor, completions: Vec::new(), comp_index: None });
+        self.update_completions();
+    }
+
+    fn open_react_prompt(&mut self) {
+        if self.selected_or_last_event(false).is_none() {
+            self.error("No message to react to");
+            return;
+        }
+        self.open_prompt(PromptKind::React, "React with: ", "");
+    }
+
+    fn update_completions(&mut self) {
+        let Some(p) = self.prompt.as_mut() else { return };
+        let text = p.editor.text().to_string();
+        p.comp_index = None;
+        p.completions = match p.kind {
+            PromptKind::Command => {
+                if let Some(rest) = text.strip_prefix("upload ") {
+                    path_completions(rest).into_iter().map(|c| format!("upload {c}")).collect()
+                } else if !text.contains(' ') {
+                    COMMANDS
+                        .iter()
+                        .filter(|(c, _)| c.starts_with(text.trim()))
+                        .map(|(c, d)| format!("{c:<15}\t{d}"))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            PromptKind::React => {
+                let t = text.to_lowercase();
+                REACTION_CHOICES
+                    .iter()
+                    .filter(|(_, names)| t.is_empty() || names.split(' ').any(|n| n.starts_with(&t)))
+                    .map(|(e, n)| format!("{e}\t{n}"))
+                    .collect()
+            }
+            PromptKind::Recover => Vec::new(),
+        };
+    }
+
+    fn prompt_key(&mut self, key: KeyEvent) {
+        let p = self.prompt.as_mut().unwrap();
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                self.prompt = None;
+                return;
+            }
+            KeyCode::Char('g') if ctrl => {
+                self.prompt = None;
+                self.info("Quit");
+                return;
+            }
+            KeyCode::Enter => {
+                let p = self.prompt.take().unwrap();
+                let mut text = p.editor.text().trim().to_string();
+                if let Some(i) = p.comp_index
+                    && let Some(c) = p.completions.get(i)
+                {
+                    let c = c.split('\t').next().unwrap_or("").trim_end().to_string();
+                    if p.kind == PromptKind::React || p.kind == PromptKind::Command {
+                        text = c;
+                    }
+                } else if p.kind == PromptKind::React
+                    && !text.is_empty()
+                    && text.is_ascii()
+                    && let Some(c) = p.completions.first()
+                {
+                    text = c.split('\t').next().unwrap_or("").trim_end().to_string();
+                }
+                match p.kind {
+                    PromptKind::Command => self.run_command(&text),
+                    PromptKind::React => {
+                        if !text.is_empty() {
+                            self.react(text);
+                        }
+                    }
+                    PromptKind::Recover => self.run_command(&format!("recover {text}")),
+                }
+                return;
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                if p.completions.is_empty() {
+                    return;
+                }
+                if p.completions.len() == 1 || p.kind == PromptKind::Command && key.code == KeyCode::Tab {
+                    // complete common prefix / single
+                    let first = p.completions[p.comp_index.unwrap_or(0)]
+                        .split('\t')
+                        .next()
+                        .unwrap_or("")
+                        .trim_end()
+                        .to_string();
+                    if p.kind == PromptKind::Command {
+                        let suffix = if first.ends_with('/') || first.starts_with("upload ") { "" } else { " " };
+                        if p.completions.len() == 1 || p.comp_index.is_some() {
+                            p.editor.set_text(&format!("{first}{suffix}"));
+                            self.update_completions();
+                            return;
+                        }
+                        let common = common_prefix(
+                            &p.completions
+                                .iter()
+                                .map(|c| c.split('\t').next().unwrap_or("").trim_end().to_string())
+                                .collect::<Vec<_>>(),
+                        );
+                        if common.len() > p.editor.text().len() {
+                            p.editor.set_text(&common);
+                            self.update_completions();
+                            return;
+                        }
+                    }
+                }
+                let n = p.completions.len();
+                p.comp_index = Some(p.comp_index.map(|i| (i + 1) % n).unwrap_or(0));
+                return;
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                if p.completions.is_empty() {
+                    return;
+                }
+                let n = p.completions.len();
+                p.comp_index = Some(p.comp_index.map(|i| (i + n - 1) % n).unwrap_or(n - 1));
+                return;
+            }
+            KeyCode::Char('n') if ctrl => {
+                let n = p.completions.len();
+                if n > 0 {
+                    p.comp_index = Some(p.comp_index.map(|i| (i + 1) % n).unwrap_or(0));
+                }
+                return;
+            }
+            KeyCode::Char('p') if ctrl => {
+                let n = p.completions.len();
+                if n > 0 {
+                    p.comp_index = Some(p.comp_index.map(|i| (i + n - 1) % n).unwrap_or(n - 1));
+                }
+                return;
+            }
+            _ => {}
+        }
+        let before = p.editor.text().to_string();
+        p.editor.handle_key(key, &mut self.kill_ring);
+        if p.editor.text() != before {
+            self.update_completions();
+        }
+    }
+
+    fn open_switcher(&mut self) {
+        let mut editor = Editor::new();
+        editor.multiline = false;
+        self.popup = Some(Popup::RoomSwitcher { editor, selected: 0 });
+    }
+
+    pub fn switcher_matches(&self, filter: &str) -> Vec<usize> {
+        let mut v: Vec<(i64, usize)> =
+            self.rooms.iter().enumerate().filter_map(|(i, r)| fuzzy_score(filter, &r.name).map(|s| (s, i))).collect();
+        if !filter.is_empty() {
+            v.sort_by(|a, b| b.0.cmp(&a.0).then(self.rooms[b.1].last_ts.cmp(&self.rooms[a.1].last_ts)));
+        } else {
+            v.sort_by(|a, b| {
+                let ra = &self.rooms[a.1];
+                let rb = &self.rooms[b.1];
+                (rb.unread + rb.highlight * 100)
+                    .cmp(&(ra.unread + ra.highlight * 100))
+                    .then(rb.last_ts.cmp(&ra.last_ts))
+            });
+        }
+        v.into_iter().map(|(_, i)| i).collect()
+    }
+
+    fn popup_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let cancel = key.code == KeyCode::Esc || is_ctrl(&key, 'g');
+        let popup = self.popup.take().unwrap();
+        match popup {
+            Popup::RoomSwitcher { mut editor, mut selected } => {
+                if cancel {
+                    return;
+                }
+                let matches = self.switcher_matches(editor.text());
+                match key.code {
+                    KeyCode::Enter => {
+                        if let Some(&i) = matches.get(selected) {
+                            let id = self.rooms[i].id.clone();
+                            self.open_room(id);
+                            if self.focus == Focus::Rooms {
+                                self.focus = Focus::Composer;
+                            }
+                        }
+                        return;
+                    }
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1).min(matches.len().saturating_sub(1)),
+                    KeyCode::Char('n') if ctrl => selected = (selected + 1).min(matches.len().saturating_sub(1)),
+                    KeyCode::Up | KeyCode::BackTab => selected = selected.saturating_sub(1),
+                    KeyCode::Char('p') if ctrl => selected = selected.saturating_sub(1),
+                    _ => {
+                        let before = editor.text().to_string();
+                        editor.handle_key(key, &mut self.kill_ring);
+                        if editor.text() != before {
+                            selected = 0;
+                        }
+                    }
+                }
+                self.popup = Some(Popup::RoomSwitcher { editor, selected });
+            }
+            Popup::Menu { x, y, items, mut selected, target } => {
+                if cancel {
+                    return;
+                }
+                match key.code {
+                    KeyCode::Enter => {
+                        if let Some(it) = items.get(selected) {
+                            let a = it.action.clone();
+                            self.select_target(target);
+                            self.do_action(a);
+                        }
+                        return;
+                    }
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1) % items.len(),
+                    KeyCode::Char('n') if ctrl => selected = (selected + 1) % items.len(),
+                    KeyCode::Up | KeyCode::BackTab => selected = (selected + items.len() - 1) % items.len(),
+                    KeyCode::Char('p') if ctrl => selected = (selected + items.len() - 1) % items.len(),
+                    _ => {}
+                }
+                self.popup = Some(Popup::Menu { x, y, items, selected, target });
+            }
+            Popup::Help { mut scroll } => {
+                match key.code {
+                    KeyCode::Down | KeyCode::Char('j') => scroll = scroll.saturating_add(1),
+                    KeyCode::Char('n') if ctrl => scroll = scroll.saturating_add(1),
+                    KeyCode::Up | KeyCode::Char('k') => scroll = scroll.saturating_sub(1),
+                    KeyCode::Char('p') if ctrl => scroll = scroll.saturating_sub(1),
+                    KeyCode::PageDown | KeyCode::Char(' ') => scroll = scroll.saturating_add(10),
+                    KeyCode::Char('v') if ctrl => scroll = scroll.saturating_add(10),
+                    KeyCode::PageUp => scroll = scroll.saturating_sub(10),
+                    KeyCode::Char('v') if key.modifiers.contains(KeyModifiers::ALT) => {
+                        scroll = scroll.saturating_sub(10)
+                    }
+                    _ => return,
+                }
+                self.popup = Some(Popup::Help { scroll });
+            }
+            Popup::Confirm { question, action } => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.do_action(action),
+                KeyCode::Char('n') | KeyCode::Char('N') => {}
+                _ if cancel => {}
+                _ => self.popup = Some(Popup::Confirm { question, action }),
+            },
+            Popup::Info { .. } => {}
+            Popup::VerifyRequest { req, who } => match key.code {
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    matrix::drive_verification(self.client.clone(), req, true, self.tx.clone());
+                    self.popup = Some(Popup::VerifyWaiting {
+                        text: format!(
+                            "Accepted request from {who}.\nWaiting for the other side to start emoji verification…"
+                        ),
+                    });
+                }
+                KeyCode::Char('n') => {
+                    tokio::spawn(async move {
+                        let _ = req.cancel().await;
+                    });
+                }
+                _ if cancel => {
+                    tokio::spawn(async move {
+                        let _ = req.cancel().await;
+                    });
+                }
+                _ => self.popup = Some(Popup::VerifyRequest { req, who }),
+            },
+            Popup::VerifyEmoji { sas, emojis, decimals } => match key.code {
+                KeyCode::Char('y') => {
+                    let s = sas.clone();
+                    tokio::spawn(async move {
+                        let _ = s.confirm().await;
+                    });
+                    self.popup = Some(Popup::VerifyWaiting { text: "Confirmed. Waiting for the other side…".into() });
+                }
+                KeyCode::Char('n') => {
+                    tokio::spawn(async move {
+                        let _ = sas.mismatch().await;
+                    });
+                    self.error("Emojis did not match — verification cancelled");
+                }
+                _ if cancel => {
+                    tokio::spawn(async move {
+                        let _ = sas.cancel().await;
+                    });
+                }
+                _ => self.popup = Some(Popup::VerifyEmoji { sas, emojis, decimals }),
+            },
+            Popup::VerifyWaiting { text } => {
+                if !cancel {
+                    self.popup = Some(Popup::VerifyWaiting { text });
+                }
+            }
+            Popup::IncomingCall { who, video } => match key.code {
+                KeyCode::Char('a') | KeyCode::Char('y') | KeyCode::Enter => self.accept_call(false),
+                KeyCode::Char('v') => self.accept_call(true),
+                KeyCode::Char('d') | KeyCode::Char('n') => self.decline_call(),
+                _ if cancel => self.decline_call(),
+                _ => self.popup = Some(Popup::IncomingCall { who, video }),
+            },
+        }
+    }
+
+    fn select_target(&mut self, target: Option<TimelineUniqueId>) {
+        if let Some(t) = target
+            && let Some(v) = self.view_mut()
+        {
+            v.selected = Some(t);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Mouse
+
+    pub fn hit_at(&self, x: u16, y: u16) -> Option<Hit> {
+        // later entries are on top
+        self.hits
+            .iter()
+            .rev()
+            .find(|(r, _)| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
+            .map(|(_, h)| h.clone())
+    }
+
+    pub fn toggle_mouse(&mut self) {
+        self.mouse_enabled = !self.mouse_enabled;
+        self.mouse_changed = true;
+        self.info(if self.mouse_enabled {
+            "Mouse enabled (F2 to disable for text selection)"
+        } else {
+            "Mouse disabled — select text with the terminal; F2 to re-enable"
+        });
+    }
+
+    pub fn on_mouse(&mut self, m: MouseEvent) {
+        let hit = self.hit_at(m.column, m.row);
+        match m.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let up = m.kind == MouseEventKind::ScrollUp;
+                if let Some(Popup::Help { scroll }) = &mut self.popup {
+                    *scroll = if up { scroll.saturating_sub(3) } else { scroll.saturating_add(3) };
+                    return;
+                }
+                if let Some(Popup::RoomSwitcher { selected, .. }) = &mut self.popup {
+                    *selected = if up { selected.saturating_sub(1) } else { *selected + 1 };
+                    return;
+                }
+                match hit {
+                    Some(Hit::Room(_)) | Some(Hit::RoomListArea) => {
+                        self.room_scroll = if up { self.room_scroll.saturating_sub(3) } else { self.room_scroll + 3 };
+                    }
+                    _ => self.scroll_timeline(if up { 3 } else { -3 }),
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let double = matches!(&self.last_click, Some((t, h)) if Some(h) == hit.as_ref() && t.elapsed() < Duration::from_millis(400));
+                if let Some(h) = &hit {
+                    self.last_click = Some((Instant::now(), h.clone()));
+                }
+                if self.popup.is_some() {
+                    match hit {
+                        Some(Hit::PopupItem(i)) => self.popup_click(i),
+                        Some(Hit::PopupArea) => {}
+                        _ => self.popup = None,
+                    }
+                    return;
+                }
+                match hit {
+                    Some(Hit::Divider) => self.dragging_divider = true,
+                    Some(Hit::Room(id)) => {
+                        self.room_cursor = Some(id.clone());
+                        self.open_room(id);
+                        self.focus = if self.current_entry().map(|r| r.kind == RoomKind::Invite).unwrap_or(false) {
+                            Focus::Timeline
+                        } else {
+                            Focus::Composer
+                        };
+                    }
+                    Some(Hit::RoomListArea) => self.focus = Focus::Rooms,
+                    Some(Hit::TimelineItem(i)) => {
+                        self.focus = Focus::Timeline;
+                        if let Some(v) = self.view_mut()
+                            && let Some(it) = v.items.get(i)
+                        {
+                            v.selected = Some(it.unique_id().clone());
+                        }
+                        if double {
+                            self.cmd_open(true);
+                        }
+                    }
+                    Some(Hit::TimelineMedia(i)) => {
+                        if let Some(v) = self.view_mut()
+                            && let Some(it) = v.items.get(i)
+                        {
+                            v.selected = Some(it.unique_id().clone());
+                        }
+                        self.focus = Focus::Timeline;
+                        self.cmd_open(true);
+                    }
+                    Some(Hit::TimelineArea) => self.focus = Focus::Timeline,
+                    Some(Hit::Composer) => {
+                        self.focus = Focus::Composer;
+                        if let Some((r, _)) = self.hits.iter().find(|(_, h)| *h == Hit::Composer) {
+                            let col = m.column.saturating_sub(r.x) as usize;
+                            let row = m.row.saturating_sub(r.y) as usize;
+                            let w = self.composer_width;
+                            self.composer.click(w, col, row);
+                        }
+                    }
+                    Some(Hit::InviteAccept) => self.run_command("accept"),
+                    Some(Hit::InviteDecline) => self.run_command("decline"),
+                    Some(Hit::CallMute) => self.toggle_mute(),
+                    Some(Hit::CallHangup) => self.run_command("hangup"),
+                    Some(Hit::CallRoom) => {
+                        if let Some(r) = self.call.as_ref().map(|c| c.room.clone()) {
+                            self.open_room(r);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                if self.popup.is_some() {
+                    self.popup = None;
+                    return;
+                }
+                match hit {
+                    Some(Hit::TimelineItem(i)) | Some(Hit::TimelineMedia(i)) => {
+                        self.open_message_menu(i, m.column, m.row)
+                    }
+                    Some(Hit::Room(id)) => self.open_room_menu(id, m.column, m.row),
+                    _ => {}
+                }
+            }
+            MouseEventKind::Down(MouseButton::Middle) => {
+                // paste top of kill ring like X11 primary
+                if let Some(Hit::Composer) = hit
+                    && let Some(t) = self.kill_ring.top().cloned()
+                {
+                    self.composer.insert_str(&t);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.dragging_divider {
+                    self.room_list_width = m.column.clamp(12, 80);
+                }
+            }
+            MouseEventKind::Up(_) => self.dragging_divider = false,
+            _ => {}
+        }
+    }
+
+    fn popup_click(&mut self, i: usize) {
+        let Some(popup) = self.popup.take() else { return };
+        match popup {
+            Popup::RoomSwitcher { editor, .. } => {
+                let matches = self.switcher_matches(editor.text());
+                if let Some(&ri) = matches.get(i) {
+                    let id = self.rooms[ri].id.clone();
+                    self.open_room(id);
+                    self.focus = Focus::Composer;
+                }
+            }
+            Popup::Menu { items, target, .. } => {
+                if let Some(it) = items.get(i) {
+                    let a = it.action.clone();
+                    self.select_target(target);
+                    self.do_action(a);
+                }
+            }
+            Popup::Confirm { action, question } => {
+                if i == 0 {
+                    self.do_action(action);
+                } else if i != 1 {
+                    self.popup = Some(Popup::Confirm { action, question });
+                }
+            }
+            Popup::VerifyRequest { req, who } => {
+                if i == 0 {
+                    matrix::drive_verification(self.client.clone(), req, true, self.tx.clone());
+                    self.popup = Some(Popup::VerifyWaiting {
+                        text: format!(
+                            "Accepted request from {who}.\nWaiting for the other side to start emoji verification…"
+                        ),
+                    });
+                } else {
+                    tokio::spawn(async move {
+                        let _ = req.cancel().await;
+                    });
+                }
+            }
+            Popup::VerifyEmoji { sas, .. } => {
+                if i == 0 {
+                    tokio::spawn(async move {
+                        let _ = sas.confirm().await;
+                    });
+                    self.popup = Some(Popup::VerifyWaiting { text: "Confirmed. Waiting for the other side…".into() });
+                } else {
+                    tokio::spawn(async move {
+                        let _ = sas.mismatch().await;
+                    });
+                }
+            }
+            Popup::IncomingCall { .. } => match i {
+                0 => self.accept_call(false),
+                1 => self.accept_call(true),
+                _ => self.decline_call(),
+            },
+            other => self.popup = Some(other),
+        }
+    }
+
+    fn open_message_menu(&mut self, idx: usize, x: u16, y: u16) {
+        let Some(v) = self.view_mut() else { return };
+        let Some(item) = v.items.get(idx).cloned() else { return };
+        let Some(ev) = item.as_event() else { return };
+        v.selected = Some(item.unique_id().clone());
+        self.focus = Focus::Timeline;
+        let mut items = Vec::new();
+        if ev.can_be_replied_to() {
+            items.push(MenuItem { label: "↩  Reply".into(), action: Action::Reply });
+        }
+        if ev.is_own() && ev.is_editable() {
+            items.push(MenuItem { label: "✎  Edit".into(), action: Action::Edit });
+        }
+        if let Some((_, _, kind)) = item_media(ev) {
+            let label = match kind {
+                MediaKind::Image => "📷  Open image",
+                MediaKind::Video => "🎬  Play video",
+                MediaKind::Audio => "🔊  Play audio",
+                MediaKind::File => "📂  Open file",
+            };
+            items.push(MenuItem { label: label.into(), action: Action::Open });
+            items.push(MenuItem { label: "💾  Save attachment".into(), action: Action::Save });
+        }
+        items.push(MenuItem { label: "☺  React…".into(), action: Action::React });
+        let quick: String = QUICK_REACTIONS[..6].join(" ");
+        let _ = quick;
+        for r in &QUICK_REACTIONS[..4] {
+            items.push(MenuItem { label: format!("   {r}"), action: Action::QuickReact(r.to_string()) });
+        }
+        if item_body(ev).is_some() {
+            items.push(MenuItem { label: "⎘  Copy text".into(), action: Action::Copy });
+        }
+        items.push(MenuItem { label: "ⓘ  Details".into(), action: Action::Details });
+        if ev.is_own() {
+            items.push(MenuItem { label: "✖  Delete".into(), action: Action::Delete });
+        }
+        let target = Some(item.unique_id().clone());
+        self.popup = Some(Popup::Menu { x, y, items, selected: 0, target });
+    }
+
+    fn open_room_menu(&mut self, id: OwnedRoomId, x: u16, y: u16) {
+        let Some(r) = self.rooms.iter().find(|r| r.id == id) else { return };
+        let mut items = vec![MenuItem { label: "Open".into(), action: Action::RoomOpen(id.clone()) }];
+        if r.kind == RoomKind::Invite {
+            items.push(MenuItem { label: "Accept invite".into(), action: Action::Command("accept".into()) });
+            items.push(MenuItem { label: "Decline invite".into(), action: Action::Command("decline".into()) });
+        } else {
+            items.push(MenuItem { label: "Mark as read".into(), action: Action::RoomRead(id.clone()) });
+            items.push(MenuItem {
+                label: if r.kind == RoomKind::Favourite { "★ Unfavourite".into() } else { "☆ Favourite".into() },
+                action: Action::RoomFavourite(id.clone()),
+            });
+            items.push(MenuItem {
+                label: if r.kind == RoomKind::LowPriority { "Normal priority".into() } else { "Low priority".into() },
+                action: Action::RoomLowPriority(id.clone()),
+            });
+            items.push(MenuItem { label: "Leave room".into(), action: Action::RoomLeave(id.clone()) });
+        }
+        if matches!(items.get(1).map(|i| &i.action), Some(Action::Command(_))) {
+            // invites act on the current room: open it first
+            self.open_room(id);
+        }
+        self.popup = Some(Popup::Menu { x, y, items, selected: 0, target: None });
+    }
+
+    fn do_action(&mut self, a: Action) {
+        match a {
+            Action::Reply => self.cmd_reply(),
+            Action::Edit => self.cmd_edit(),
+            Action::React => self.open_react_prompt(),
+            Action::QuickReact(r) => self.react(r),
+            Action::Delete => self.cmd_delete(),
+            Action::Open => self.cmd_open(true),
+            Action::Save => self.cmd_open(false),
+            Action::Copy => self.cmd_copy(),
+            Action::Details => self.cmd_details(),
+            Action::RoomOpen(id) => {
+                self.open_room(id);
+                self.focus = Focus::Composer;
+            }
+            Action::RoomRead(id) => {
+                if let Some(room) = self.client.get_room(&id) {
+                    let tl = self.views.get(&id).map(|v| v.timeline.clone());
+                    tokio::spawn(async move {
+                        if let Some(tl) = tl {
+                            let _ = tl.mark_as_read(ReceiptType::Read).await;
+                        } else if let Ok(tl) = matrix_sdk_ui::timeline::TimelineBuilder::new(&room).build().await {
+                            let _ = tl.mark_as_read(ReceiptType::Read).await;
+                        }
+                        let _ = room.set_unread_flag(false).await;
+                    });
+                }
+            }
+            Action::RoomFavourite(id) => {
+                if let Some(room) = self.client.get_room(&id) {
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        let fav = !room.is_favourite();
+                        if let Err(e) = room.set_is_favourite(fav, None).await {
+                            let _ = tx.send(AppEvent::Error(format!("{e}")));
+                        }
+                    });
+                }
+            }
+            Action::RoomLowPriority(id) => {
+                if let Some(room) = self.client.get_room(&id) {
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        let low = !room.is_low_priority();
+                        if let Err(e) = room.set_is_low_priority(low, None).await {
+                            let _ = tx.send(AppEvent::Error(format!("{e}")));
+                        }
+                    });
+                }
+            }
+            Action::RoomLeave(id) => {
+                if let Some(room) = self.client.get_room(&id) {
+                    let tx = self.tx.clone();
+                    let name = self.rooms.iter().find(|r| r.id == id).map(|r| r.name.clone()).unwrap_or_default();
+                    self.views.remove(&id);
+                    if self.current.as_ref() == Some(&id) {
+                        self.current = None;
+                    }
+                    tokio::spawn(async move {
+                        match room.leave().await {
+                            Ok(()) => {
+                                let _ = tx.send(AppEvent::Status(format!("Left {name}")));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::Error(format!("Leave failed: {e}")));
+                            }
+                        }
+                    });
+                }
+            }
+            Action::Command(c) => self.run_command(&c),
+        }
+    }
+
+    fn confirm_leave(&mut self) {
+        let Some(id) = self.current.clone() else { return };
+        let name = self.current_entry().map(|r| r.name.clone()).unwrap_or_default();
+        self.popup =
+            Some(Popup::Confirm { question: format!("Leave room “{name}”?"), action: Action::RoomLeave(id) });
+    }
+
+    // ------------------------------------------------------------------
+    // Message actions
+
+    /// Selected event, or the last event (own only if `own`).
+    fn selected_or_last_event(&self, own: bool) -> Option<EventTimelineItem> {
+        if let Some(e) = self.selected_event() {
+            return Some(e);
+        }
+        let v = self.view()?;
+        v.items.iter().rev().filter_map(|i| i.as_event()).find(|e| !own || e.is_own()).cloned()
+    }
+
+    fn cmd_reply(&mut self) {
+        let Some(ev) = self.selected_or_last_event(false) else {
+            self.error("Nothing to reply to");
+            return;
+        };
+        let Some(event_id) = ev.event_id().map(|e| e.to_owned()) else {
+            self.error("Can't reply to a message that hasn't been sent yet");
+            return;
+        };
+        let snippet = item_body(&ev).unwrap_or_else(|| "…".into());
+        self.mode = ComposeMode::Reply {
+            event_id,
+            who: sender_name(&ev),
+            snippet: matrix::truncate(&snippet.replace('\n', " "), 80),
+        };
+        self.leave_timeline();
+    }
+
+    fn cmd_edit(&mut self) {
+        let ev = match self.selected_event() {
+            Some(e) => Some(e),
+            None => self.selected_or_last_event(true),
+        };
+        let Some(ev) = ev else {
+            self.error("Nothing to edit");
+            return;
+        };
+        if !ev.is_own() || !ev.is_editable() {
+            self.error("You can only edit your own text messages");
+            return;
+        }
+        let body = item_body(&ev).unwrap_or_default();
+        self.composer.set_text(&body);
+        self.mode = ComposeMode::Edit { id: ev.identifier(), snippet: matrix::truncate(&body.replace('\n', " "), 80) };
+        self.leave_timeline();
+    }
+
+    fn cmd_delete(&mut self) {
+        let Some(ev) = self.selected_event() else {
+            self.error("Select a message first (Up / click)");
+            return;
+        };
+        if self.popup.is_none() {
+            let snippet = item_body(&ev).map(|b| matrix::truncate(&b.replace('\n', " "), 50)).unwrap_or_default();
+            let question = format!("Delete message “{snippet}”?");
+            // re-enter through the confirm popup
+            self.popup = Some(Popup::Confirm { question, action: Action::Command("__delete".into()) });
+        }
+    }
+
+    fn really_delete(&mut self) {
+        let Some(ev) = self.selected_event() else { return };
+        let Some(v) = self.view() else { return };
+        let tl = v.timeline.clone();
+        let id = ev.identifier();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = tl.redact(&id, None).await {
+                let _ = tx.send(AppEvent::Error(format!("Delete failed: {e}")));
+            }
+        });
+    }
+
+    fn react(&mut self, key: String) {
+        let Some(ev) = self.selected_or_last_event(false) else { return };
+        let Some(v) = self.view() else { return };
+        let tl = v.timeline.clone();
+        let id = ev.identifier();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = tl.toggle_reaction(&id, &key).await {
+                let _ = tx.send(AppEvent::Error(format!("Reaction failed: {e}")));
+            }
+        });
+    }
+
+    fn cmd_copy(&mut self) {
+        let Some(ev) = self.selected_event() else { return };
+        if let Some(body) = item_body(&ev) {
+            self.kill_ring.push(body.clone(), false, false);
+            copy_to_clipboard(&body);
+            self.info("Copied message text (C-y to yank)");
+        }
+    }
+
+    fn cmd_details(&mut self) {
+        let Some(ev) = self.selected_event() else { return };
+        let ts = chrono::DateTime::from_timestamp_millis(u64::from(ev.timestamp().0) as i64)
+            .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string())
+            .unwrap_or_default();
+        let mut text = format!(
+            "From:   {} ({})\nTime:   {}\nEvent:  {}\n",
+            sender_name(&ev),
+            ev.sender(),
+            ts,
+            ev.event_id().map(|e| e.to_string()).unwrap_or_else(|| "(local echo)".into())
+        );
+        if let Some(info) = ev.encryption_info() {
+            text.push_str(&format!(
+                "Encrypted: yes (device {})\n",
+                info.sender_device.as_ref().map(|d| d.to_string()).unwrap_or_default()
+            ));
+        } else {
+            text.push_str("Encrypted: no\n");
+        }
+        use matrix_sdk_ui::timeline::TimelineEventShieldState as S;
+        match ev.get_shield(false) {
+            S::Red { code } => text.push_str(&format!("Warning:   {code:?}\n")),
+            S::Grey { code } => text.push_str(&format!("Notice:    {code:?}\n")),
+            S::None => {}
+        }
+        let receipts: Vec<String> = ev.read_receipts().keys().map(|u| u.to_string()).collect();
+        if !receipts.is_empty() {
+            text.push_str(&format!("Read by:   {}\n", receipts.join(", ")));
+        }
+        self.popup = Some(Popup::Info { title: "Message details".into(), text });
+    }
+
+    fn cmd_open(&mut self, open: bool) {
+        let ev = self.selected_event().or_else(|| {
+            let v = self.view()?;
+            v.items.iter().rev().filter_map(|i| i.as_event()).find(|e| item_media(e).is_some()).cloned()
+        });
+        let Some(ev) = ev else {
+            self.error("No attachment here");
+            return;
+        };
+        let Some((source, filename, kind)) = item_media(&ev) else {
+            // maybe a link in the body
+            if let Some(body) = item_body(&ev)
+                && let Some(url) =
+                    body.split_whitespace().find(|w| w.starts_with("http://") || w.starts_with("https://"))
+            {
+                let _ = matrix::spawn_external(&self.cfg.file_opener, std::path::Path::new(url));
+                self.info(format!("Opening {url}"));
+                return;
+            }
+            self.error("This message has no attachment");
+            return;
+        };
+        let opener = if open {
+            Some(match kind {
+                MediaKind::Image => self.cfg.image_viewer.clone(),
+                MediaKind::Video => self.cfg.video_player.clone(),
+                MediaKind::Audio => self.cfg.audio_player.clone(),
+                MediaKind::File => self.cfg.file_opener.clone(),
+            })
+        } else {
+            None
+        };
+        let dir = if open { self.paths.cache_dir.join("media") } else { self.cfg.download_dir() };
+        matrix::download_and_open(self.client.clone(), source, filename, dir, opener, self.tx.clone());
+    }
+
+    // ------------------------------------------------------------------
+    // Sending
+
+    fn submit(&mut self) {
+        let text = self.composer.text().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.hist_pos = None;
+        if self.history.last() != Some(&text) {
+            self.history.push(text.clone());
+            self.save_history();
+        }
+        if let Some(cmd) = text.strip_prefix('/')
+            && !cmd.starts_with('/')
+        {
+            self.composer.take();
+            self.run_command(cmd);
+            return;
+        }
+        // "//foo" sends "/foo"
+        let text = if text.starts_with("//") { text[1..].to_string() } else { text };
+        self.composer.take();
+        self.send_typing(false);
+        self.send_message(RoomMessageEventContentWithoutRelation::text_markdown(&text));
+    }
+
+    fn send_message(&mut self, content: RoomMessageEventContentWithoutRelation) {
+        let Some(v) = self.view_mut() else {
+            self.error("No room selected");
+            return;
+        };
+        v.scroll = 0;
+        v.selected = None;
+        let tl = v.timeline.clone();
+        let tx = self.tx.clone();
+        let mode = std::mem::replace(&mut self.mode, ComposeMode::Normal);
+        tokio::spawn(async move {
+            use matrix_sdk::room::edit::EditedContent;
+            let r = match mode {
+                ComposeMode::Normal => {
+                    let c: RoomMessageEventContent = content.with_relation(None);
+                    tl.send(c.into()).await.map(|_| ())
+                }
+                ComposeMode::Reply { event_id, .. } => tl.send_reply(content, event_id).await.map(|_| ()),
+                ComposeMode::Edit { id, .. } => tl.edit(&id, EditedContent::RoomMessage(content)).await,
+            };
+            if let Err(e) = r {
+                let _ = tx.send(AppEvent::Error(format!("Send failed: {e}")));
+            }
+        });
+    }
+
+    pub fn run_command(&mut self, line: &str) {
+        let line = line.trim();
+        let (cmd, arg) = match line.split_once(char::is_whitespace) {
+            Some((c, a)) => (c, a.trim()),
+            None => (line, ""),
+        };
+        let cmd = cmd.trim_start_matches('/');
+        // allow unique prefixes
+        let cmd_full: String = if COMMANDS.iter().any(|(c, _)| *c == cmd) || cmd.starts_with("__") {
+            cmd.to_string()
+        } else {
+            let m: Vec<&str> = COMMANDS.iter().map(|(c, _)| *c).filter(|c| c.starts_with(cmd)).collect();
+            if m.len() == 1 { m[0].to_string() } else { cmd.to_string() }
+        };
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let room = self.current.as_ref().and_then(|r| client.get_room(r));
+        macro_rules! need_room {
+            () => {
+                match room.clone() {
+                    Some(r) => r,
+                    None => {
+                        self.error("No room selected");
+                        return;
+                    }
+                }
+            };
+        }
+        match cmd_full.as_str() {
+            "" => {}
+            "help" => self.popup = Some(Popup::Help { scroll: 0 }),
+            "quit" | "q" => self.quit = true,
+            "__delete" => self.really_delete(),
+            "join" => {
+                if arg.is_empty() {
+                    self.open_prompt(PromptKind::Command, "M-x ", "join #");
+                    return;
+                }
+                let arg = arg.to_string();
+                tokio::spawn(async move {
+                    match RoomOrAliasId::parse(&arg) {
+                        Ok(id) => match client.join_room_by_id_or_alias(&id, &[]).await {
+                            Ok(room) => {
+                                let _ = tx.send(AppEvent::Status(format!("Joined {arg}")));
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                                let _ = tx.send(AppEvent::OpenRoom(room.room_id().to_owned()));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::Error(format!("Join failed: {e}")));
+                            }
+                        },
+                        Err(_) => {
+                            let _ = tx.send(AppEvent::Error("Use #alias:server or !roomid:server".into()));
+                        }
+                    }
+                });
+            }
+            "leave" => self.confirm_leave(),
+            "invite" => {
+                let room = need_room!();
+                let Ok(uid) = UserId::parse(arg) else {
+                    self.error("Usage: invite @user:server");
+                    return;
+                };
+                tokio::spawn(async move {
+                    match room.invite_user_by_id(&uid).await {
+                        Ok(()) => {
+                            let _ = tx.send(AppEvent::Status(format!("Invited {uid}")));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::Error(format!("Invite failed: {e}")));
+                        }
+                    }
+                });
+            }
+            "dm" => {
+                let Ok(uid) = UserId::parse(arg) else {
+                    self.error("Usage: dm @user:server");
+                    return;
+                };
+                if let Some(room) = client.get_dm_room(&uid) {
+                    self.open_room(room.room_id().to_owned());
+                    return;
+                }
+                tokio::spawn(async move {
+                    match client.create_dm(&uid).await {
+                        Ok(room) => {
+                            let _ = tx.send(AppEvent::Status(format!("Started chat with {uid}")));
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            let _ = tx.send(AppEvent::OpenRoom(room.room_id().to_owned()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::Error(format!("Could not create DM: {e}")));
+                        }
+                    }
+                });
+            }
+            "create" => {
+                if arg.is_empty() {
+                    self.error("Usage: create <room name>");
+                    return;
+                }
+                let name = arg.to_string();
+                tokio::spawn(async move {
+                    use matrix_sdk::ruma::api::client::room::create_room::v3::Request;
+                    use matrix_sdk::ruma::events::{InitialStateEvent, room::encryption::RoomEncryptionEventContent};
+                    let mut req = Request::new();
+                    req.name = Some(name.clone());
+                    req.initial_state = vec![
+                        InitialStateEvent::with_empty_state_key(RoomEncryptionEventContent::with_recommended_defaults())
+                            .to_raw_any(),
+                    ];
+                    match client.create_room(req).await {
+                        Ok(room) => {
+                            let _ = tx.send(AppEvent::Status(format!("Created {name}")));
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            let _ = tx.send(AppEvent::OpenRoom(room.room_id().to_owned()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::Error(format!("Create failed: {e}")));
+                        }
+                    }
+                });
+            }
+            "topic" => {
+                let room = need_room!();
+                let t = arg.to_string();
+                tokio::spawn(async move {
+                    if let Err(e) = room.set_room_topic(&t).await {
+                        let _ = tx.send(AppEvent::Error(format!("{e}")));
+                    }
+                });
+            }
+            "name" => {
+                let room = need_room!();
+                let t = arg.to_string();
+                tokio::spawn(async move {
+                    if let Err(e) = room.set_name(t).await {
+                        let _ = tx.send(AppEvent::Error(format!("{e}")));
+                    }
+                });
+            }
+            "upload" => {
+                let Some(v) = self.view() else {
+                    self.error("No room selected");
+                    return;
+                };
+                if arg.is_empty() {
+                    self.open_prompt(PromptKind::Command, "M-x ", "upload ~/");
+                    return;
+                }
+                let path = expand_tilde(arg);
+                if !path.is_file() {
+                    self.error(format!("No such file: {}", path.display()));
+                    return;
+                }
+                matrix::upload_file(v.timeline.clone(), path, tx);
+            }
+            "me" => {
+                if !arg.is_empty() {
+                    self.send_message(RoomMessageEventContentWithoutRelation::emote_markdown(arg));
+                }
+            }
+            "plain" => {
+                if !arg.is_empty() {
+                    self.send_message(RoomMessageEventContentWithoutRelation::text_plain(arg));
+                }
+            }
+            "react" => {
+                if arg.is_empty() {
+                    self.open_react_prompt();
+                } else {
+                    self.react(arg.to_string());
+                }
+            }
+            "reply" => self.cmd_reply(),
+            "edit" => self.cmd_edit(),
+            "delete" | "redact" => self.cmd_delete(),
+            "open" => self.cmd_open(true),
+            "save" => self.cmd_open(false),
+            "accept" => {
+                let room = need_room!();
+                let rid = room.room_id().to_owned();
+                tokio::spawn(async move {
+                    match room.join().await {
+                        Ok(()) => {
+                            let _ = tx.send(AppEvent::Status("Joined".into()));
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            let _ = tx.send(AppEvent::OpenRoom(rid));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::Error(format!("Join failed: {e}")));
+                        }
+                    }
+                });
+                self.focus = Focus::Composer;
+            }
+            "decline" => {
+                let room = need_room!();
+                self.current = None;
+                tokio::spawn(async move {
+                    match room.leave().await {
+                        Ok(()) => {
+                            let _ = tx.send(AppEvent::Status("Invite declined".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::Error(format!("Decline failed: {e}")));
+                        }
+                    }
+                });
+            }
+            "verify" => {
+                let user = if arg.is_empty() {
+                    None
+                } else {
+                    match UserId::parse(arg) {
+                        Ok(u) => Some(u),
+                        Err(_) => {
+                            self.error("Usage: verify [@user:server]");
+                            return;
+                        }
+                    }
+                };
+                let own = user.is_none();
+                self.popup = Some(Popup::VerifyWaiting {
+                    text: if own {
+                        "Verification request sent to your other sessions.\nAccept it in Element (or another client) and choose emoji verification…".into()
+                    } else {
+                        "Verification request sent.\nWaiting for the other user to accept…".into()
+                    },
+                });
+                tokio::spawn(async move {
+                    match matrix::request_verification(&client, user).await {
+                        Ok(req) => matrix::drive_verification(client, req, false, tx),
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::VerificationCancelled(format!("{e}")));
+                        }
+                    }
+                });
+            }
+            "recover" => {
+                if arg.is_empty() {
+                    self.open_prompt(PromptKind::Recover, "Recovery key (or passphrase): ", "");
+                    return;
+                }
+                let key = arg.to_string();
+                self.info("Recovering keys…");
+                tokio::spawn(async move {
+                    match client.encryption().recovery().recover(&key).await {
+                        Ok(()) => {
+                            let _ =
+                                tx.send(AppEvent::Status("✔ Recovery complete — encrypted history unlocked".into()));
+                            let _ = tx.send(AppEvent::VerificationDone("Session unlocked with recovery key".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::Error(format!("Recovery failed: {e}")));
+                        }
+                    }
+                });
+            }
+            "setup-recovery" => {
+                self.info("Setting up recovery…");
+                tokio::spawn(async move {
+                    match client.encryption().recovery().enable().wait_for_backups_to_upload().await {
+                        Ok(key) => {
+                            let _ = tx.send(AppEvent::RecoveryKey(key));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::Error(format!(
+                                "Could not set up recovery: {e} (if you already have a key, use `recover`)"
+                            )));
+                        }
+                    }
+                });
+            }
+            "e2ee" => {
+                let e2ee = self.e2ee.clone();
+                let verified = self.verified;
+                tokio::spawn(async move {
+                    let mut text = String::new();
+                    if let Some(d) = client.device_id() {
+                        text.push_str(&format!("Device:      {d}\n"));
+                    }
+                    if let Ok(Some(dev)) = client.encryption().get_own_device().await {
+                        text.push_str(&format!(
+                            "Fingerprint: {}\n",
+                            dev.ed25519_key().map(|k| k.to_base64()).unwrap_or_default()
+                        ));
+                    }
+                    text.push_str(&format!(
+                        "Verified:    {}\n",
+                        match verified {
+                            Some(true) => "yes ✔",
+                            Some(false) => "no — run `verify` or `recover`",
+                            None => "unknown",
+                        }
+                    ));
+                    text.push_str(&format!("Recovery:    {e2ee}\n"));
+                    if let Some(cs) = client.encryption().cross_signing_status().await {
+                        text.push_str(&format!(
+                            "Cross-signing keys: master {} / self-signing {} / user-signing {}\n",
+                            yn(cs.has_master),
+                            yn(cs.has_self_signing),
+                            yn(cs.has_user_signing)
+                        ));
+                    }
+                    text.push_str("\nTo read old encrypted messages on this device either\n  • verify:  M-x verify  (confirm emojis on another logged-in device), or\n  • recover: M-x recover (enter your recovery key / security key).");
+                    let _ = tx.send(AppEvent::Info("Encryption".into(), text));
+                });
+            }
+            "read" => {
+                if let Some(id) = self.current.clone() {
+                    self.do_action(Action::RoomRead(id));
+                }
+            }
+            "favourite" | "fav" => {
+                if let Some(id) = self.current.clone() {
+                    self.do_action(Action::RoomFavourite(id));
+                }
+            }
+            "lowpriority" => {
+                if let Some(id) = self.current.clone() {
+                    self.do_action(Action::RoomLowPriority(id));
+                }
+            }
+            "mouse" => self.toggle_mouse(),
+            "images" => {
+                self.cfg.image_previews = !self.cfg.image_previews;
+                self.clear_screen = true;
+                self.info(format!("Image previews {}", if self.cfg.image_previews { "on" } else { "off" }));
+            }
+            "avatars" => {
+                self.cfg.avatars = !self.cfg.avatars;
+                self.clear_screen = true;
+                self.info(format!("Avatars {}", if self.cfg.avatars { "on" } else { "off" }));
+            }
+            "icons" => {
+                let on = !crate::icons::emoji();
+                crate::icons::set_emoji(on);
+                self.clear_screen = true;
+                self.info(format!(
+                    "Icons: {} (set icons = \"{}\" in config.toml to keep it)",
+                    if on { "emoji" } else { "text" },
+                    if on { "emoji" } else { "text" }
+                ));
+            }
+            "search" => {
+                self.start_isearch(true);
+                if !arg.is_empty() {
+                    if let Some(s) = self.isearch.as_mut() {
+                        s.editor.set_text(arg);
+                    }
+                    self.isearch_step(true);
+                }
+            }
+            "call" => self.start_call(false),
+            "videocall" => self.start_call(true),
+            "hangup" => {
+                if self.call.is_some() {
+                    self.end_call("user_hangup", None);
+                } else {
+                    self.error("No active call");
+                }
+            }
+            "answer" => {
+                if matches!(self.popup, Some(Popup::IncomingCall { .. })) {
+                    self.popup = None;
+                }
+                self.accept_call(arg == "video");
+            }
+            "mute" => self.toggle_mute(),
+            "logout" => {
+                self.popup = Some(Popup::Confirm {
+                    question: "Log out and delete local encryption keys? Make sure you have a recovery key!".into(),
+                    action: Action::Command("__logout".into()),
+                });
+            }
+            "__logout" => {
+                let paths = Paths {
+                    config_file: self.paths.config_file.clone(),
+                    data_dir: self.paths.data_dir.clone(),
+                    cache_dir: self.paths.cache_dir.clone(),
+                };
+                self.info("Logging out…");
+                tokio::spawn(async move {
+                    let _ = matrix::logout(&client, &paths).await;
+                    let _ = tx.send(AppEvent::LoggedOut);
+                });
+            }
+            other => self.error(format!("Unknown command: {other} (M-x help)")),
+        }
+    }
+}
+
+fn yn(b: bool) -> &'static str {
+    if b { "✔" } else { "✘" }
+}
+
+fn key_name(k: &KeyEvent) -> String {
+    let mut s = String::new();
+    if k.modifiers.contains(KeyModifiers::CONTROL) {
+        s.push_str("C-");
+    }
+    if k.modifiers.contains(KeyModifiers::ALT) {
+        s.push_str("M-");
+    }
+    match k.code {
+        KeyCode::Char(c) => s.push(c),
+        other => s.push_str(&format!("{other:?}")),
+    }
+    s
+}
+
+pub fn expand_tilde(p: &str) -> PathBuf {
+    if let Some(rest) = p.strip_prefix("~/") {
+        if let Some(h) = dirs::home_dir() {
+            return h.join(rest);
+        }
+    }
+    PathBuf::from(p)
+}
+
+fn common_prefix(v: &[String]) -> String {
+    let Some(first) = v.first() else { return String::new() };
+    let mut end = first.len();
+    for s in v.iter().skip(1) {
+        end = end.min(first.bytes().zip(s.bytes()).take_while(|(a, b)| a == b).count());
+    }
+    while !first.is_char_boundary(end) {
+        end -= 1;
+    }
+    first[..end].to_string()
+}
+
+fn path_completions(partial: &str) -> Vec<String> {
+    let (dir_part, file_part) = match partial.rfind('/') {
+        Some(i) => (&partial[..=i], &partial[i + 1..]),
+        None => ("", partial),
+    };
+    let dir = if dir_part.is_empty() { PathBuf::from(".") } else { expand_tilde(dir_part) };
+    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut out: Vec<String> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with(file_part) || (name.starts_with('.') && !file_part.starts_with('.')) {
+                return None;
+            }
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            Some(format!("{dir_part}{name}{}", if is_dir { "/" } else { "" }))
+        })
+        .collect();
+    out.sort();
+    out.truncate(200);
+    out
+}
