@@ -13,6 +13,7 @@ mod images;
 mod matrix;
 mod media;
 mod search;
+mod theme;
 mod ui;
 
 use std::io::Write;
@@ -128,6 +129,7 @@ async fn main() -> Result<()> {
 
     let cfg = Config::load(&paths)?;
     icons::set_emoji(cfg.icons == "emoji");
+    theme::init(&cfg.colors);
 
     let client = match matrix::restore(&paths).await {
         Ok(Some(c)) => c,

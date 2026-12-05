@@ -28,6 +28,11 @@ image_protocol = "auto"
 # Use "emoji" if your terminal font setup can display colour emoji.
 icons = "text"
 
+# Colours: "auto" uses 24-bit colour when $COLORTERM says the terminal has
+# it and the 256 colour palette otherwise; "truecolor" and "256" force one
+# of them; "terminal" uses only the 16 colours of your terminal palette.
+colors = "auto"
+
 # Show profile pictures in the room list and next to messages.
 avatars = true
 

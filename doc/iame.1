@@ -232,7 +232,15 @@ Click a room to open it, click a message to select it, double\-click a
 message or click an image to open it.
 Right\-click a message or room for a context menu.
 The wheel scrolls; the divider between the panes can be dragged.
-A middle click in the composer yanks.
+Dragging selects text (within one pane) and puts it into the primary
+selection; a middle click pastes the primary selection into the composer,
+or into the minibuffer prompt when one is open.
+This uses
+.BR wl\-copy / wl\-paste ,
+.BR xclip (1)
+or
+.BR xsel (1);
+without them the middle click yanks the top of the kill ring.
 .SH COMMANDS
 Commands are entered after
 .B M\-x
@@ -357,6 +365,17 @@ asks the terminal whether it supports sixel graphics.
 uses only symbols found in ordinary monospace fonts,
 .I emoji
 uses emoji.
+.TP
+.B colors
+.I auto
+(24\-bit colour when
+.B $COLORTERM
+says so, else the 256 colour palette),
+.IR truecolor ,
+.IR 256 ,
+or
+.I terminal
+to use only the 16 colours of the terminal palette.
 .TP
 .BR avatars ", " image_previews ", " room_list_previews ", " mouse ", " notifications
 Turn features on or off.

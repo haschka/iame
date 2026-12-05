@@ -35,6 +35,11 @@ image_protocol = "auto"
 # Use "emoji" if your terminal font setup can display colour emoji.
 icons = "text"
 
+# Colours: "auto" uses 24-bit colour when $COLORTERM says the terminal has
+# it and the 256 colour palette otherwise; "truecolor" and "256" force one
+# of them; "terminal" uses only the 16 colours of your terminal palette.
+colors = "auto"
+
 # Show profile pictures in the room list and next to messages.
 avatars = true
 
@@ -88,6 +93,7 @@ pub struct Config {
     pub image_protocol: String,
     pub avatars: bool,
     pub icons: String,
+    pub colors: String,
     pub room_list_width: u16,
     pub room_list_previews: bool,
     pub mouse: bool,
@@ -117,6 +123,7 @@ impl Default for Config {
             image_protocol: "auto".into(),
             avatars: true,
             icons: "text".into(),
+            colors: "auto".into(),
             room_list_width: 34,
             room_list_previews: true,
             mouse: true,
@@ -191,6 +198,7 @@ mod tests {
         let d = Config::default();
         assert_eq!(parsed.image_viewer, d.image_viewer);
         assert_eq!(parsed.icons, d.icons);
+        assert_eq!(parsed.colors, d.colors);
         assert_eq!(parsed.audio_source, d.audio_source);
         assert_eq!(parsed.video_sink, d.video_sink);
         assert_eq!(parsed.room_list_width, d.room_list_width);

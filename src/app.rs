@@ -74,6 +74,19 @@ impl RoomView {
     }
 }
 
+/// Text being selected with a mouse drag (screen cells, clipped to the
+/// pane the drag started in).
+#[derive(Clone, Debug)]
+pub struct MouseSel {
+    pub anchor: (u16, u16),
+    pub head: (u16, u16),
+    pub clip: Rect,
+    /// The pointer has moved since the button went down.
+    pub moved: bool,
+    /// Copy the selection to PRIMARY at the next draw.
+    pub copy: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hit {
     Room(OwnedRoomId),
@@ -247,6 +260,10 @@ pub struct App {
     pub mouse_enabled: bool,
     pub mouse_changed: bool,
     pub dragging_divider: bool,
+    pub mouse_sel: Option<MouseSel>,
+    /// Screen areas covered by pictures in the last frame (not text, so a
+    /// mouse selection leaves them out).
+    pub image_rects: Vec<Rect>,
     pub last_click: Option<(Instant, Hit)>,
     pub quit: bool,
     pub terminal_focused: bool,
@@ -349,6 +366,71 @@ fn copy_to_clipboard(text: &str) {
     }
 }
 
+fn on_wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+/// Put text into the primary selection (what a middle-click pastes in
+/// other X11 / Wayland programs). Tries wl-copy, xclip and xsel, and also
+/// asks the terminal through OSC 52, which some terminals honour.
+pub fn copy_to_primary(text: &str) {
+    use std::io::Write;
+    let seq = format!("\x1b]52;p;{}\x07", base64(text.as_bytes()));
+    let mut out = std::io::stdout();
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
+    let mut tools: Vec<(&str, Vec<&str>)> =
+        vec![("xclip", vec!["-selection", "primary", "-i"]), ("xsel", vec!["--primary", "--input"])];
+    if on_wayland() {
+        tools.insert(0, ("wl-copy", vec!["--primary"]));
+    }
+    for (prog, args) in tools {
+        if let Ok(mut child) = std::process::Command::new(prog)
+            .args(&args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            // xclip / wl-copy keep running while they own the selection
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            break;
+        }
+    }
+}
+
+/// Read the primary selection in the background and deliver it as
+/// [`AppEvent::PastePrimary`] (empty if no tool could read it).
+fn request_primary(tx: UnboundedSender<AppEvent>) {
+    tokio::task::spawn_blocking(move || {
+        let mut tools: Vec<(&str, Vec<&str>)> =
+            vec![("xclip", vec!["-selection", "primary", "-o"]), ("xsel", vec!["--primary", "--output"])];
+        if on_wayland() {
+            tools.insert(0, ("wl-paste", vec!["--primary", "--no-newline"]));
+        }
+        let mut text = String::new();
+        for (prog, args) in tools {
+            if let Ok(out) = std::process::Command::new(prog)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    text = String::from_utf8_lossy(&out.stdout).into_owned();
+                }
+                break;
+            }
+        }
+        let _ = tx.send(AppEvent::PastePrimary(text));
+    });
+}
+
 pub fn fuzzy_score(needle: &str, hay: &str) -> Option<i64> {
     if needle.is_empty() {
         return Some(0);
@@ -421,6 +503,8 @@ impl App {
             mouse_enabled,
             mouse_changed: false,
             dragging_divider: false,
+            mouse_sel: None,
+            image_rects: Vec::new(),
             last_click: None,
             quit: false,
             terminal_focused: true,
@@ -523,6 +607,21 @@ impl App {
                 }
             }
             AppEvent::Image(key, img) => self.images.insert(key, img),
+            AppEvent::PastePrimary(text) => {
+                let text = if text.is_empty() { self.kill_ring.top().cloned().unwrap_or_default() } else { text };
+                if text.is_empty() {
+                    return;
+                }
+                let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                if let Some(p) = self.prompt.as_mut() {
+                    p.editor.insert_str(&text.replace('\n', " "));
+                } else if let Some(Popup::RoomSwitcher { editor, .. }) = self.popup.as_mut() {
+                    editor.insert_str(&text.replace('\n', " "));
+                } else if self.popup.is_none() && self.current.is_some() {
+                    self.focus = Focus::Composer;
+                    self.composer.insert_str(&text);
+                }
+            }
             AppEvent::Status(s) => {
                 tracing::info!("status: {s}");
                 self.info(s)
@@ -549,7 +648,7 @@ impl App {
                 self.popup = Some(Popup::VerifyEmoji { sas, emojis, decimals });
             }
             AppEvent::VerificationDone(msg) => {
-                self.popup = Some(Popup::Info { title: "✔ Verified".into(), text: msg.clone() });
+                self.popup = Some(Popup::Info { title: "Verified".into(), text: msg.clone() });
                 self.info(msg);
                 self.refresh_verified();
             }
@@ -820,6 +919,7 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        self.mouse_sel = None;
         // Popups first
         if self.popup.is_some() {
             self.popup_key(key);
@@ -1613,6 +1713,28 @@ impl App {
             .map(|(_, h)| h.clone())
     }
 
+    /// Begin a possible text selection at a button press: find the pane
+    /// under the pointer and clip the selection to its text.
+    fn start_mouse_sel(&mut self, x: u16, y: u16) {
+        let inside = |r: &Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+        let indent = if self.cfg.avatars { 6 } else { 2 };
+        let clip = self.hits.iter().find_map(|(r, h)| match h {
+            Hit::TimelineArea if inside(r) => {
+                let dx = indent.min(r.width.saturating_sub(1));
+                Some(Rect { x: r.x + dx, width: r.width - dx, ..*r })
+            }
+            Hit::RoomListArea | Hit::Composer if inside(r) => Some(*r),
+            _ => None,
+        });
+        if let Some(clip) = clip
+            && clip.width > 0
+            && clip.height > 0
+        {
+            let p = (x.clamp(clip.x, clip.x + clip.width - 1), y);
+            self.mouse_sel = Some(MouseSel { anchor: p, head: p, clip, moved: false, copy: false });
+        }
+    }
+
     pub fn toggle_mouse(&mut self) {
         self.mouse_enabled = !self.mouse_enabled;
         self.mouse_changed = true;
@@ -1647,6 +1769,10 @@ impl App {
                 let double = matches!(&self.last_click, Some((t, h)) if Some(h) == hit.as_ref() && t.elapsed() < Duration::from_millis(400));
                 if let Some(h) = &hit {
                     self.last_click = Some((Instant::now(), h.clone()));
+                }
+                self.mouse_sel = None;
+                if self.popup.is_none() && !matches!(hit, Some(Hit::Divider)) {
+                    self.start_mouse_sel(m.column, m.row);
                 }
                 if self.popup.is_some() {
                     match hit {
@@ -1724,19 +1850,40 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Middle) => {
-                // paste top of kill ring like X11 primary
-                if let Some(Hit::Composer) = hit
-                    && let Some(t) = self.kill_ring.top().cloned()
-                {
-                    self.composer.insert_str(&t);
+                // paste the primary selection, like any X11 program
+                if matches!(hit, Some(Hit::Room(_)) | Some(Hit::RoomListArea)) && self.prompt.is_none() {
+                    return;
                 }
+                if let Some(Hit::Composer) = hit
+                    && let Some((r, _)) = self.hits.iter().find(|(_, h)| *h == Hit::Composer)
+                {
+                    let col = m.column.saturating_sub(r.x) as usize;
+                    let row = m.row.saturating_sub(r.y) as usize;
+                    let w = self.composer_width;
+                    self.composer.click(w, col, row);
+                }
+                request_primary(self.tx.clone());
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if self.dragging_divider {
                     self.room_list_width = m.column.clamp(12, 80);
+                } else if let Some(sel) = self.mouse_sel.as_mut() {
+                    let c = sel.clip;
+                    let x = m.column.clamp(c.x, c.x + c.width - 1);
+                    let y = m.row.clamp(c.y, c.y + c.height - 1);
+                    if (x, y) != sel.anchor {
+                        sel.moved = true;
+                    }
+                    sel.head = (x, y);
                 }
             }
-            MouseEventKind::Up(_) => self.dragging_divider = false,
+            MouseEventKind::Up(_) => {
+                self.dragging_divider = false;
+                match self.mouse_sel.as_mut() {
+                    Some(sel) if sel.moved => sel.copy = true,
+                    _ => self.mouse_sel = None,
+                }
+            }
             _ => {}
         }
     }
@@ -1809,33 +1956,33 @@ impl App {
         self.focus = Focus::Timeline;
         let mut items = Vec::new();
         if ev.can_be_replied_to() {
-            items.push(MenuItem { label: "↩  Reply".into(), action: Action::Reply });
+            items.push(MenuItem { label: "Reply".into(), action: Action::Reply });
         }
         if ev.is_own() && ev.is_editable() {
-            items.push(MenuItem { label: "✎  Edit".into(), action: Action::Edit });
+            items.push(MenuItem { label: "Edit".into(), action: Action::Edit });
         }
         if let Some((_, _, kind)) = item_media(ev) {
             let label = match kind {
-                MediaKind::Image => "📷  Open image",
-                MediaKind::Video => "🎬  Play video",
-                MediaKind::Audio => "🔊  Play audio",
-                MediaKind::File => "📂  Open file",
+                MediaKind::Image => "Open image",
+                MediaKind::Video => "Play video",
+                MediaKind::Audio => "Play audio",
+                MediaKind::File => "Open file",
             };
             items.push(MenuItem { label: label.into(), action: Action::Open });
-            items.push(MenuItem { label: "💾  Save attachment".into(), action: Action::Save });
+            items.push(MenuItem { label: "Save attachment".into(), action: Action::Save });
         }
-        items.push(MenuItem { label: "☺  React…".into(), action: Action::React });
+        items.push(MenuItem { label: "React…".into(), action: Action::React });
         let quick: String = QUICK_REACTIONS[..6].join(" ");
         let _ = quick;
         for r in &QUICK_REACTIONS[..4] {
-            items.push(MenuItem { label: format!("   {r}"), action: Action::QuickReact(r.to_string()) });
+            items.push(MenuItem { label: format!("React {r}"), action: Action::QuickReact(r.to_string()) });
         }
         if item_body(ev).is_some() {
-            items.push(MenuItem { label: "⎘  Copy text".into(), action: Action::Copy });
+            items.push(MenuItem { label: "Copy text".into(), action: Action::Copy });
         }
-        items.push(MenuItem { label: "ⓘ  Details".into(), action: Action::Details });
+        items.push(MenuItem { label: "Details".into(), action: Action::Details });
         if ev.is_own() {
-            items.push(MenuItem { label: "✖  Delete".into(), action: Action::Delete });
+            items.push(MenuItem { label: "Delete".into(), action: Action::Delete });
         }
         let target = Some(item.unique_id().clone());
         self.popup = Some(Popup::Menu { x, y, items, selected: 0, target });
@@ -1850,7 +1997,11 @@ impl App {
         } else {
             items.push(MenuItem { label: "Mark as read".into(), action: Action::RoomRead(id.clone()) });
             items.push(MenuItem {
-                label: if r.kind == RoomKind::Favourite { "★ Unfavourite".into() } else { "☆ Favourite".into() },
+                label: if r.kind == RoomKind::Favourite {
+                    "Remove from favourites".into()
+                } else {
+                    "Add to favourites".into()
+                },
                 action: Action::RoomFavourite(id.clone()),
             });
             items.push(MenuItem {
@@ -2416,8 +2567,7 @@ impl App {
                 tokio::spawn(async move {
                     match client.encryption().recovery().recover(&key).await {
                         Ok(()) => {
-                            let _ =
-                                tx.send(AppEvent::Status("✔ Recovery complete — encrypted history unlocked".into()));
+                            let _ = tx.send(AppEvent::Status("Recovery complete, encrypted history unlocked".into()));
                             let _ = tx.send(AppEvent::VerificationDone("Session unlocked with recovery key".into()));
                         }
                         Err(e) => {
@@ -2458,7 +2608,7 @@ impl App {
                     text.push_str(&format!(
                         "Verified:    {}\n",
                         match verified {
-                            Some(true) => "yes ✔",
+                            Some(true) => "yes",
                             Some(false) => "no — run `verify` or `recover`",
                             None => "unknown",
                         }
@@ -2561,7 +2711,7 @@ impl App {
 }
 
 fn yn(b: bool) -> &'static str {
-    if b { "✔" } else { "✘" }
+    if b { "yes" } else { "no" }
 }
 
 fn key_name(k: &KeyEvent) -> String {

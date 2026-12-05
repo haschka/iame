@@ -1,4 +1,20 @@
 //! Rendering.
+//!
+//! The screen follows the layout of hoopoe: a one-line top bar with the
+//! name badge and the connection state, one frame around the two panes
+//! with each pane's title set into the top border, and a line of key
+//! hints underneath. Colours come from `theme`.
+//!
+//! ```text
+//!  iame                                   @me:server  ● online  E2EE  Sun 06 Dec 14:08
+//! ┌─ Rooms  3 unread ─────┬─ Bob  encrypted ────────────────────────────────┐
+//! │ People  2             │      Bob  14:02                                 │
+//! │▌ Bob            14:02 │      Are you still up for Saturday?             │
+//! │  You: see you at …    ├─ Replying to Bob ──────────── Bob is typing… ───┤
+//! │                       │ › _                                             │
+//! └───────────────────────┴─────────────────────────────────────────────────┘
+//!  RET send   M-RET newline   ↑ messages   C-x b rooms   M-x commands   F1 help
+//! ```
 
 use std::sync::Arc;
 
@@ -12,59 +28,18 @@ use ratatui::{
     Frame,
     buffer::Buffer,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block as WBlock, BorderType, Borders, Clear, Paragraph, Wrap},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Focus, Hit, MediaKind, Popup, PromptKind, item_media, sender_name};
+use crate::app::{App, Focus, Hit, Popup, PromptKind, sender_name};
 use crate::matrix::{RoomKind, SyncStatus};
+use crate::theme::{self as th, fg, user_color};
 
-// ---------------------------------------------------------------------------
-// Theme
-
-// Colours follow the terminal palette (your ~/.Xresources): black
-// background, white text, color12 (#66CCFF) as the accent like the fvwm
-// active window and the Emacs mode line. Greys come from the xterm 256
-// colour ramp and are kept bright enough to read on black.
-const ACCENT: Color = Color::Indexed(12); // #66CCFF
-const ACCENT2: Color = Color::Indexed(13); // #CC66FF
-const DIM: Color = Color::Indexed(250); // #bcbcbc secondary text
-const FAINT: Color = Color::Indexed(246); // #949494 borders, placeholders
-const TEXT: Color = Color::Indexed(15); // white
-const SEL_BG: Color = Color::Indexed(235); // #262626 (like org-block #202020)
-const CUR_BG: Color = Color::Indexed(238); // #444444
-const RED: Color = Color::Indexed(9); // #FF6666
-const GREEN: Color = Color::Indexed(2); // #66FF66
-const YELLOW: Color = Color::Indexed(11); // #FFFF66
-const BAR_BG: Color = Color::Reset; // terminal background (black)
-const CODE: Color = Color::Indexed(11); // inline code
-const CODE_BG: Color = Color::Indexed(234);
-const LINK: Color = Color::Indexed(14); // #66FFFF
-
-const NAME_COLORS: [Color; 9] = [
-    Color::Indexed(12), // #66CCFF
-    Color::Indexed(11), // #FFFF66
-    Color::Indexed(9),  // #FF6666
-    Color::Indexed(2),  // #66FF66
-    Color::Indexed(13), // #CC66FF
-    Color::Indexed(14), // #66FFFF
-    Color::Indexed(10), // #00FF00
-    Color::Indexed(3),  // #FFFF00
-    Color::Indexed(6),  // #00FFFF
-];
-
-pub fn user_color(id: &str) -> Color {
-    let mut h: u32 = 5381;
-    for b in id.bytes() {
-        h = h.wrapping_mul(33) ^ b as u32;
-    }
-    NAME_COLORS[(h % NAME_COLORS.len() as u32) as usize]
-}
-
-fn dim() -> Style {
-    Style::default().fg(DIM)
+fn muted() -> Style {
+    fg(th::muted())
 }
 
 fn initial(name: &str) -> String {
@@ -90,7 +65,7 @@ fn fmt_short_ts(ms: u64, fmt: &str) -> String {
     } else if (now - t).num_days() < 6 {
         t.format("%a").to_string()
     } else if t.year() == now.year() {
-        t.format("%d %b").to_string()
+        t.format("%b %d").to_string()
     } else {
         t.format("%m/%y").to_string()
     }
@@ -231,11 +206,10 @@ fn wrap_styled(segs: &[(String, Style)], width: usize) -> Vec<Vec<Span<'static>>
     lines
 }
 
-/// Split a message body into styled segments: URLs, mentions of me, code.
 /// Highlight search matches inside styled segments.
 fn highlight(segs: Vec<(String, Style)>, query: Option<&str>) -> Vec<(String, Style)> {
     let Some(q) = query.filter(|q| !q.is_empty()) else { return segs };
-    let hl = Style::default().fg(Color::Black).bg(YELLOW).add_modifier(Modifier::BOLD);
+    let hl = th::matched().add_modifier(Modifier::BOLD);
     let mut out = Vec::new();
     for (text, st) in segs {
         let ranges = crate::search::match_ranges(&text, q);
@@ -258,6 +232,8 @@ fn highlight(segs: Vec<(String, Style)>, query: Option<&str>) -> Vec<(String, St
     out
 }
 
+/// Split a message body into styled segments: code, quotes, bold, URLs
+/// and mentions of me.
 fn style_body(body: &str, base: Style, me_names: &[String]) -> Vec<(String, Style)> {
     let body = &clean(body);
     let mut out: Vec<(String, Style)> = Vec::new();
@@ -268,18 +244,18 @@ fn style_body(body: &str, base: Style, me_names: &[String]) -> Vec<(String, Styl
         }
         if line.trim_start().starts_with("```") {
             in_code_block = !in_code_block;
-            out.push((line.to_string(), Style::default().fg(FAINT)));
+            out.push((line.to_string(), fg(th::frame())));
             continue;
         }
         if in_code_block {
-            out.push((line.to_string(), Style::default().fg(GREEN)));
+            out.push((line.to_string(), fg(th::good())));
             continue;
         }
         if line.starts_with("> ") || line == ">" {
-            out.push(("┃ ".into(), Style::default().fg(FAINT)));
+            out.push(("│ ".into(), fg(th::frame())));
             out.push((
                 line.trim_start_matches('>').trim_start().to_string(),
-                base.fg(DIM).add_modifier(Modifier::ITALIC),
+                base.fg(th::subtle()).add_modifier(Modifier::ITALIC),
             ));
             continue;
         }
@@ -289,7 +265,7 @@ fn style_body(body: &str, base: Style, me_names: &[String]) -> Vec<(String, Styl
                 in_code = !in_code;
             }
             if in_code {
-                out.push((part.to_string(), Style::default().fg(CODE).bg(CODE_BG)));
+                out.push((part.to_string(), Style::default().fg(th::warm()).bg(th::panel())));
                 continue;
             }
             for (bi, bpart) in part.split("**").enumerate() {
@@ -298,7 +274,6 @@ fn style_body(body: &str, base: Style, me_names: &[String]) -> Vec<(String, Styl
                 } else {
                     base
                 };
-                // words
                 let mut buf = String::new();
                 for word in bpart.split_inclusive(' ') {
                     let w = word.trim_end();
@@ -313,9 +288,9 @@ fn style_body(body: &str, base: Style, me_names: &[String]) -> Vec<(String, Styl
                             out.push((std::mem::take(&mut buf), base));
                         }
                         let st = if is_url {
-                            Style::default().fg(LINK).add_modifier(Modifier::UNDERLINED)
+                            fg(th::accent()).add_modifier(Modifier::UNDERLINED)
                         } else {
-                            Style::default().fg(Color::Black).bg(YELLOW).add_modifier(Modifier::BOLD)
+                            fg(th::warm()).add_modifier(Modifier::BOLD)
                         };
                         out.push((w.to_string(), st));
                         if word.len() > w.len() {
@@ -452,7 +427,7 @@ fn describe_state(ev: &EventTimelineItem) -> Option<String> {
                 _ => return None,
             }
         }
-        TimelineItemContent::CallInvite => format!("☎ {who} started a call"),
+        TimelineItemContent::CallInvite => format!("{who} started a call"),
         TimelineItemContent::ProfileChange(p) => {
             if let Some(c) = p.displayname_change() {
                 match (&c.old, &c.new) {
@@ -473,13 +448,42 @@ fn describe_state(ev: &EventTimelineItem) -> Option<String> {
                 C::RoomTopic(_) => format!("{who} changed the topic"),
                 C::RoomAvatar(_) => format!("{who} changed the room avatar"),
                 C::RoomCreate(_) => format!("{who} created the room"),
-                C::RoomEncryption(_) => format!("{who} enabled end-to-end encryption 🔒"),
+                C::RoomEncryption(_) => format!("{who} enabled end-to-end encryption"),
                 C::RoomPinnedEvents(_) => format!("{who} changed pinned messages"),
                 _ => return None,
             }
         }
         _ => return None,
     })
+}
+
+/// A full-width rule with a label in the middle: `──── label ────`.
+fn centered_rule(label: &str, w: usize, rule: Style, text: Style) -> Line<'static> {
+    let label = format!(" {label} ");
+    let lw = label.width();
+    let side = w.saturating_sub(lw) / 2;
+    Line::from(vec![
+        Span::styled("─".repeat(side), rule),
+        Span::styled(label, text),
+        Span::styled("─".repeat(w.saturating_sub(side + lw)), rule),
+    ])
+}
+
+/// The two rows of a placeholder avatar: the initial on a quiet tile.
+fn avatar_tile(name: &str, color: ratatui::style::Color) -> [Vec<Span<'static>>; 2] {
+    let ini = initial(name);
+    let tile = Style::default().bg(th::panel());
+    let pad = 3usize.saturating_sub(ini.width());
+    [
+        vec![
+            Span::raw(" "),
+            Span::styled(" ", tile),
+            Span::styled(ini, tile.fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled(" ".repeat(pad), tile),
+            Span::raw(" "),
+        ],
+        vec![Span::raw(" "), Span::styled("    ", tile), Span::raw(" ")],
+    ]
 }
 
 fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16, me_names: &[String]) -> TBlock {
@@ -495,27 +499,17 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
                     let label = Local
                         .timestamp_millis_opt(ms as i64)
                         .single()
-                        .map(|t| t.format(" %A, %d %B %Y ").to_string())
+                        .map(|t| t.format("%A, %d %B %Y").to_string())
                         .unwrap_or_default();
-                    let lw = label.width();
-                    let side = w.saturating_sub(lw) / 2;
-                    b.lines.push(Line::from(vec![
-                        Span::styled("─".repeat(side), Style::default().fg(FAINT)),
-                        Span::styled(label, dim().add_modifier(Modifier::BOLD)),
-                        Span::styled("─".repeat(w.saturating_sub(side + lw)), Style::default().fg(FAINT)),
-                    ]));
+                    b.lines.push(centered_rule(&label, w, fg(th::frame()), fg(th::subtle())));
                 }
                 VirtualTimelineItem::ReadMarker => {
-                    let label = " new ";
-                    let side = w.saturating_sub(5) / 2;
-                    b.lines.push(Line::from(vec![
-                        Span::styled("─".repeat(side), Style::default().fg(RED)),
-                        Span::styled(label, Style::default().fg(RED).add_modifier(Modifier::BOLD)),
-                        Span::styled("─".repeat(w.saturating_sub(side + 5)), Style::default().fg(RED)),
-                    ]));
+                    b.lines.push(centered_rule("new", w, fg(th::bad()), fg(th::bad()).add_modifier(Modifier::BOLD)));
                 }
                 VirtualTimelineItem::TimelineStart => {
-                    b.lines.push(Line::from(Span::styled("  ✦ This is the beginning of the conversation", dim())));
+                    let t = "beginning of the conversation";
+                    let pad = w.saturating_sub(t.width()) / 2;
+                    b.lines.push(Line::from(Span::styled(format!("{}{t}", " ".repeat(pad)), muted())));
                 }
             }
             return b;
@@ -523,6 +517,8 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
         TimelineItemKind::Event(_) => {}
     }
     let ev = it.as_event().unwrap();
+    let avatars = app.cfg.avatars;
+    let indent: usize = if avatars { 6 } else { 2 };
     // state events
     if !matches!(ev.content(), TimelineItemContent::MsgLike(_)) {
         if !app.cfg.show_state_events {
@@ -530,16 +526,13 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
         }
         if let Some(text) = describe_state(ev) {
             b.selectable = true;
-            let indent = if app.cfg.avatars { 6 } else { 2 };
-            let line = format!("{}• {}", " ".repeat(indent), text);
-            b.lines.push(Line::from(Span::styled(trunc_w(&line, w), Style::default().fg(FAINT))));
+            let line = format!("{}{}", " ".repeat(indent), text);
+            b.lines.push(Line::from(Span::styled(trunc_w(&line, w), muted())));
         }
         return b;
     }
     b.selectable = true;
     let start = group_start(app, items, i);
-    let avatars = app.cfg.avatars;
-    let indent: usize = if avatars { 6 } else { 2 };
     let text_w = w.saturating_sub(indent + 1).max(8);
     let name = clean(&sender_name(ev));
     let ncolor = user_color(ev.sender().as_str());
@@ -555,20 +548,7 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
         // the picture covers these cells; keep them blank underneath
         [vec![Span::raw("      ")], vec![Span::raw("      ")]]
     } else {
-        let bg = ncolor;
-        let ini = initial(&name);
-        let pad = 4usize.saturating_sub(1 + ini.width());
-        [
-            vec![
-                Span::raw(" "),
-                Span::styled(
-                    format!(" {ini}{}", " ".repeat(pad)),
-                    Style::default().fg(Color::Black).bg(bg).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" "),
-            ],
-            vec![Span::raw(" "), Span::styled("    ", Style::default().bg(bg)), Span::raw(" ")],
-        ]
+        avatar_tile(&name, ncolor)
     };
 
     let mut body_lines: Vec<Vec<Span<'static>>> = Vec::new();
@@ -589,12 +569,14 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
                 let snip = e.content.as_message().map(|m| m.body().replace('\n', " ")).unwrap_or_else(|| "…".into());
                 (who, snip)
             }
-            _ => ("…".to_string(), "(loading reply)".to_string()),
+            _ => ("…".to_string(), "loading reply".to_string()),
         };
-        let q = trunc_w(&format!("↳ {who}: {snippet}"), text_w.saturating_sub(2));
+        let who_t = trunc_w(&who, 24);
+        let snip_w = text_w.saturating_sub(who_t.width() + 4);
         body_lines.push(vec![
-            Span::styled("┃ ", Style::default().fg(user_color(&who))),
-            Span::styled(q, dim().add_modifier(Modifier::ITALIC)),
+            Span::styled("│ ", fg(user_color(&who))),
+            Span::styled(format!("{who_t}  "), fg(th::subtle())),
+            Span::styled(trunc_w(&snippet, snip_w), muted().add_modifier(Modifier::ITALIC)),
         ]);
     }
 
@@ -605,77 +587,58 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
             let edited = m.is_edited();
             match m.msgtype() {
                 MessageType::Emote(e) => {
-                    let segs = vec![
-                        ("* ".to_string(), Style::default().fg(ncolor)),
-                        (format!("{name} "), Style::default().fg(ncolor).add_modifier(Modifier::ITALIC)),
+                    let mut segs = vec![
+                        ("* ".to_string(), fg(ncolor)),
+                        (format!("{name} "), fg(ncolor).add_modifier(Modifier::ITALIC)),
                     ];
-                    let mut segs = segs;
-                    segs.extend(style_body(
-                        &e.body,
-                        Style::default().fg(TEXT).add_modifier(Modifier::ITALIC),
-                        me_names,
-                    ));
+                    segs.extend(style_body(&e.body, th::text().add_modifier(Modifier::ITALIC), me_names));
                     body_lines.extend(wrap_styled(&highlight(segs, hq.as_deref()), text_w));
                 }
                 MessageType::Notice(n) => {
                     body_lines.extend(wrap_styled(
-                        &highlight(style_body(&n.body, Style::default().fg(DIM), me_names), hq.as_deref()),
+                        &highlight(style_body(&n.body, fg(th::subtle()), me_names), hq.as_deref()),
                         text_w,
                     ));
                 }
                 MessageType::Text(t) => {
                     body_lines.extend(wrap_styled(
-                        &highlight(style_body(&t.body, Style::default().fg(TEXT), me_names), hq.as_deref()),
+                        &highlight(style_body(&t.body, th::text(), me_names), hq.as_deref()),
                         text_w,
                     ));
                 }
                 mt @ (MessageType::Image(_) | MessageType::Video(_) | MessageType::Audio(_) | MessageType::File(_)) => {
                     is_media = true;
-                    let (icon, fname, size, hint) = match mt {
-                        MessageType::Image(c) => (
-                            "📷 ",
-                            c.filename().to_string(),
-                            c.info.as_ref().and_then(|i| i.size),
-                            "click/Enter to view",
-                        ),
-                        MessageType::Video(c) => (
-                            "🎬 ",
-                            c.filename().to_string(),
-                            c.info.as_ref().and_then(|i| i.size),
-                            "click/Enter to play",
-                        ),
-                        MessageType::Audio(c) => (
-                            "🔊 ",
-                            c.filename().to_string(),
-                            c.info.as_ref().and_then(|i| i.size),
-                            "click/Enter to play",
-                        ),
-                        MessageType::File(c) => (
-                            "📎 ",
-                            c.filename().to_string(),
-                            c.info.as_ref().and_then(|i| i.size),
-                            "click/Enter to open",
-                        ),
+                    let (kind, fname, size) = match mt {
+                        MessageType::Image(c) => {
+                            ("image", c.filename().to_string(), c.info.as_ref().and_then(|i| i.size))
+                        }
+                        MessageType::Video(c) => {
+                            ("video", c.filename().to_string(), c.info.as_ref().and_then(|i| i.size))
+                        }
+                        MessageType::Audio(c) => {
+                            ("audio", c.filename().to_string(), c.info.as_ref().and_then(|i| i.size))
+                        }
+                        MessageType::File(c) => {
+                            ("file", c.filename().to_string(), c.info.as_ref().and_then(|i| i.size))
+                        }
                         _ => unreachable!(),
                     };
                     let mut l = vec![
-                        Span::styled(icon, Style::default()),
+                        Span::styled(format!("{kind:<5}  "), muted()),
                         Span::styled(
-                            trunc_w(&fname, text_w.saturating_sub(30).max(10)),
-                            Style::default().fg(ACCENT).add_modifier(Modifier::UNDERLINED),
+                            trunc_w(&fname, text_w.saturating_sub(20).max(10)),
+                            fg(th::accent()).add_modifier(Modifier::UNDERLINED),
                         ),
                     ];
                     if let Some(s) = size {
-                        l.push(Span::styled(format!("  {}", human_size(u64::from(s))), dim()));
+                        l.push(Span::styled(format!("  {}", human_size(u64::from(s))), muted()));
                     }
-                    l.push(Span::styled(format!("  · {hint}"), Style::default().fg(FAINT)));
                     let media_start = body_lines.len();
                     body_lines.push(l);
                     // caption
-                    if let Some(caption) = m.msgtype().body().strip_prefix("").filter(|b| *b != fname && !b.is_empty())
-                    {
-                        body_lines
-                            .extend(wrap_styled(&style_body(caption, Style::default().fg(TEXT), me_names), text_w));
+                    let caption = m.msgtype().body();
+                    if caption != fname && !caption.is_empty() {
+                        body_lines.extend(wrap_styled(&style_body(caption, th::text(), me_names), text_w));
                     }
                     if app.cfg.image_previews {
                         preview = preview_source(mt);
@@ -683,52 +646,54 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
                     b.media_rows = Some((media_start, media_start + 1));
                 }
                 MessageType::Location(l) => {
-                    body_lines
-                        .push(vec![Span::raw("📍 "), Span::styled(l.geo_uri.clone(), Style::default().fg(ACCENT))]);
+                    body_lines.push(vec![
+                        Span::styled("location  ", muted()),
+                        Span::styled(l.geo_uri.clone(), fg(th::accent())),
+                    ]);
                 }
                 MessageType::VerificationRequest(_) => {
-                    body_lines.push(vec![Span::styled("🔐 requested verification", dim())]);
+                    body_lines.push(vec![Span::styled("requested verification", muted())]);
                 }
                 other => {
-                    body_lines
-                        .extend(wrap_styled(&style_body(other.body(), Style::default().fg(TEXT), me_names), text_w));
+                    body_lines.extend(wrap_styled(&style_body(other.body(), th::text(), me_names), text_w));
                 }
             }
             if edited && let Some(last) = body_lines.last_mut() {
-                last.push(Span::styled(" (edited)", Style::default().fg(FAINT)));
+                last.push(Span::styled("  edited", muted()));
             }
         }
         MsgLikeKind::Sticker(s) => {
-            body_lines.push(vec![Span::styled(format!("[sticker] {}", s.content().body), dim())]);
+            body_lines
+                .push(vec![Span::styled("sticker  ", muted()), Span::styled(s.content().body.clone(), th::text())]);
         }
         MsgLikeKind::Poll(p) => {
             let r = p.results();
-            body_lines.push(vec![Span::styled(
-                format!("📊 {}", r.question),
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            )]);
+            body_lines.push(vec![Span::styled("poll  ", muted()), Span::styled(r.question.clone(), th::bold())]);
             for a in r.answers {
                 let votes = r.votes.get(&a.id).map(|v| v.len()).unwrap_or(0);
-                body_lines.push(vec![Span::styled(format!("   ○ {}  ({votes})", a.text), Style::default().fg(TEXT))]);
+                body_lines.push(vec![
+                    Span::styled("  ○ ", fg(th::frame())),
+                    Span::styled(a.text.clone(), th::text()),
+                    Span::styled(format!("  {votes}"), fg(th::accent())),
+                ]);
             }
         }
         MsgLikeKind::Redacted => {
-            body_lines.push(vec![Span::styled(
-                "✖ Message deleted",
-                Style::default().fg(FAINT).add_modifier(Modifier::ITALIC),
-            )]);
+            body_lines.push(vec![Span::styled("message deleted", muted().add_modifier(Modifier::ITALIC))]);
         }
         MsgLikeKind::UnableToDecrypt(_) => {
-            body_lines.push(vec![Span::styled(
-                "✗ Unable to decrypt yet — waiting for keys (M-x verify or M-x recover)",
-                Style::default().fg(DIM).add_modifier(Modifier::ITALIC),
-            )]);
+            body_lines.push(vec![
+                Span::styled("unable to decrypt yet, waiting for keys  ", muted().add_modifier(Modifier::ITALIC)),
+                Span::styled("M-x verify", th::key()),
+                Span::styled(" or ", muted()),
+                Span::styled("M-x recover", th::key()),
+            ]);
         }
         MsgLikeKind::Other(o) => {
-            body_lines.push(vec![Span::styled(format!("[{}]", o.event_type()), Style::default().fg(FAINT))]);
+            body_lines.push(vec![Span::styled(o.event_type().to_string(), muted())]);
         }
         MsgLikeKind::LiveLocation(_) => {
-            body_lines.push(vec![Span::styled("📍 live location", dim())]);
+            body_lines.push(vec![Span::styled("live location", muted())]);
         }
     }
     if body_lines.is_empty() {
@@ -739,8 +704,8 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
     if let Some(state) = ev.send_state() {
         let last = body_lines.last_mut().unwrap();
         match state {
-            EventSendState::NotSentYet { .. } => last.push(Span::styled(" ⏳", dim())),
-            EventSendState::SendingFailed { .. } => last.push(Span::styled(" ⚠ not sent", Style::default().fg(RED))),
+            EventSendState::NotSentYet { .. } => last.push(Span::styled("  sending…", muted())),
+            EventSendState::SendingFailed { .. } => last.push(Span::styled("  not sent", fg(th::bad()))),
             EventSendState::Sent { .. } => {}
         }
     }
@@ -756,13 +721,9 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
             .images
             .fit_cells(&key, max_w, max_h)
             .or_else(|| dims.map(|d| crate::images::fit_cells(d, font, max_w, max_h)));
-        match app.images.get(&key) {
-            None => {
-                app.images.want(&key);
-                app.image_sources.insert(key.clone(), (src, thumb));
-            }
-            Some(crate::images::Entry::Failed(_)) => {}
-            _ => {}
+        if app.images.get(&key).is_none() {
+            app.images.want(&key);
+            app.image_sources.insert(key.clone(), (src, thumb));
         }
         let failed = matches!(app.images.get(&key), Some(crate::images::Entry::Failed(_)));
         if !failed {
@@ -774,7 +735,7 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
                     }
                     preview_place = Some((row, pw, ph, key));
                 }
-                None => body_lines.push(vec![Span::styled("⏳ loading preview…", Style::default().fg(FAINT))]),
+                None => body_lines.push(vec![Span::styled("loading preview…", muted())]),
             }
         }
     }
@@ -783,23 +744,22 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
     }
 
     // reactions
-    let reactions = Some(ev.reactions());
-    if let Some(rs) = reactions
-        && !rs.is_empty()
-    {
+    let rs = ev.reactions();
+    if !rs.is_empty() {
         let mut l: Vec<Span<'static>> = Vec::new();
         for (key, senders) in rs.iter() {
-            let mine = senders.contains_key(&app.me);
-            let st =
-                if mine { Style::default().fg(Color::Black).bg(ACCENT) } else { Style::default().fg(TEXT).bg(CUR_BG) };
+            let st = if senders.contains_key(&app.me) { th::pill_info() } else { th::pill_off() };
             l.push(Span::styled(format!(" {} {} ", clean(key), senders.len()), st));
             l.push(Span::raw(" "));
         }
         body_lines.push(l);
     }
     if let Some(ts) = &ml.thread_summary {
-        body_lines
-            .push(vec![Span::styled(format!("💬 {} replies in thread", ts.num_replies), Style::default().fg(ACCENT2))]);
+        let n = ts.num_replies;
+        body_lines.push(vec![Span::styled(
+            format!("{n} {} in thread", if n == 1 { "reply" } else { "replies" }),
+            fg(th::accent2()),
+        )]);
     }
 
     // header
@@ -807,11 +767,11 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
     if start {
         let mut h: Vec<Span<'static>> = if avatars { avatar_rows[0].clone() } else { vec![Span::raw("  ")] };
         let max_name = w.saturating_sub(indent + 12).max(6);
-        h.push(Span::styled(trunc_w(&name, max_name), Style::default().fg(ncolor).add_modifier(Modifier::BOLD)));
-        h.push(Span::styled(format!("  {}", fmt_time(ts, &app.cfg.time_format)), Style::default().fg(FAINT)));
+        h.push(Span::styled(trunc_w(&name, max_name), fg(ncolor).add_modifier(Modifier::BOLD)));
+        h.push(Span::styled(format!("  {}", fmt_time(ts, &app.cfg.time_format)), muted()));
         match ev.get_shield(false) {
-            TimelineEventShieldState::Red { .. } => h.push(Span::styled(" ⚠", Style::default().fg(RED))),
-            TimelineEventShieldState::Grey { .. } => h.push(Span::styled(" ⚠", Style::default().fg(FAINT))),
+            TimelineEventShieldState::Red { .. } => h.push(Span::styled("  unverified", fg(th::warm()))),
+            TimelineEventShieldState::Grey { .. } => h.push(Span::styled("  unverified", muted())),
             TimelineEventShieldState::None => {}
         }
         b.lines.push(Line::from(h));
@@ -828,7 +788,6 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
     for (n, l) in body_lines.into_iter().enumerate() {
         let mut spans: Vec<Span<'static>> =
             if avatars && start && n == 0 { avatar_rows[1].clone() } else { vec![Span::raw(" ".repeat(indent))] };
-        // continuation lines in a group: show time of the message on hover-like dim
         spans.extend(l);
         b.lines.push(Line::from(spans));
     }
@@ -842,14 +801,81 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
 }
 
 // ---------------------------------------------------------------------------
+// Frame
+
+/// Draw the box around both panes, with the divider between them.
+fn draw_frame(buf: &mut Buffer, r: Rect, split: u16, divider_hot: bool) {
+    let st = fg(th::frame());
+    let (x0, y0, x1, y1) = (r.x, r.y, r.x + r.width - 1, r.y + r.height - 1);
+    for x in x0..=x1 {
+        buf[(x, y0)].set_symbol("─").set_style(st);
+        buf[(x, y1)].set_symbol("─").set_style(st);
+    }
+    for y in y0..=y1 {
+        buf[(x0, y)].set_symbol("│").set_style(st);
+        buf[(x1, y)].set_symbol("│").set_style(st);
+    }
+    buf[(x0, y0)].set_symbol("┌");
+    buf[(x1, y0)].set_symbol("┐");
+    buf[(x0, y1)].set_symbol("└");
+    buf[(x1, y1)].set_symbol("┘");
+    if split > x0 && split < x1 {
+        let dst = if divider_hot { fg(th::accent()) } else { st };
+        for y in y0 + 1..y1 {
+            buf[(split, y)].set_symbol("│").set_style(dst);
+        }
+        buf[(split, y0)].set_symbol("┬");
+        buf[(split, y1)].set_symbol("┴");
+    }
+}
+
+/// Write a pane title into a border line starting at the corner `x`:
+/// `┌─ Title  meta ───`.
+fn border_title(buf: &mut Buffer, x: u16, y: u16, max_w: u16, spans: Vec<Span<'static>>) {
+    if max_w < 4 {
+        return;
+    }
+    let mut line = vec![Span::styled("─ ", fg(th::frame()))];
+    line.extend(spans);
+    line.push(Span::raw(" "));
+    sl(buf, x + 1, y, &Line::from(line), max_w.saturating_sub(2));
+}
+
+/// A text label set into a border, right aligned at `right` (exclusive).
+fn border_label_right(buf: &mut Buffer, right: u16, y: u16, min_x: u16, text: &str, st: Style) {
+    let t = format!(" {text} ");
+    let tw = t.width() as u16;
+    if right < min_x + tw + 1 {
+        return;
+    }
+    ss(buf, right - tw - 1, y, &t, st);
+}
+
+/// A scroll thumb drawn over a vertical frame line. `top` is the number of
+/// rows scrolled past at the top of `total`.
+fn border_thumb(buf: &mut Buffer, x: u16, y: u16, height: u16, total: usize, top: usize) {
+    let h = height as usize;
+    if total <= h || h == 0 {
+        return;
+    }
+    let th_len = (h * h / total).clamp(1, h);
+    let max_top = total - h;
+    let pos = ((h - th_len) as f64 * (top.min(max_top) as f64 / max_top as f64)).round() as usize;
+    for i in 0..th_len {
+        buf[(x, y + (pos + i) as u16)].set_symbol("┃").set_style(fg(th::accent()));
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Main draw
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     app.hits.clear();
+    app.image_rects.clear();
     let area = f.area();
-    f.buffer_mut().set_style(area, Style::default().fg(TEXT));
-    if area.height < 6 || area.width < 30 {
-        f.render_widget(Paragraph::new("Terminal too small"), area);
+    f.buffer_mut().set_style(area, th::text());
+    if area.height < 8 || area.width < 40 {
+        f.render_widget(Paragraph::new("terminal too small").style(muted()), area);
         return;
     }
     // graphics protocols are disabled while overlays are open (they would
@@ -860,66 +886,133 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         app.images.graphics = false;
     }
 
-    let title = Rect { x: 0, y: 0, width: area.width, height: 1 };
+    let top = Rect { x: 0, y: 0, width: area.width, height: 1 };
     let echo = Rect { x: 0, y: area.height - 1, width: area.width, height: 1 };
-    let main = Rect { x: 0, y: 1, width: area.width, height: area.height - 2 };
+    let frame = Rect { x: 0, y: 1, width: area.width, height: area.height - 2 };
 
-    draw_title(f, app, title);
+    let rw = app.room_list_width.clamp(12, frame.width / 2);
+    draw_frame(f.buffer_mut(), frame, frame.x + rw, app.dragging_divider);
+    draw_top(f, app, top);
 
-    let rw = app.room_list_width.min(main.width / 2);
-    let rooms_area = Rect { x: main.x, y: main.y, width: rw, height: main.height };
-    let divider = Rect { x: main.x + rw, y: main.y, width: 1, height: main.height };
-    let right = Rect { x: main.x + rw + 1, y: main.y, width: main.width - rw - 1, height: main.height };
+    let inner_y = frame.y + 1;
+    let inner_h = frame.height - 2;
+    let rooms_area = Rect { x: frame.x + 1, y: inner_y, width: rw - 1, height: inner_h };
+    let divider = Rect { x: frame.x + rw, y: inner_y, width: 1, height: inner_h };
+    let right = Rect { x: frame.x + rw + 1, y: inner_y, width: frame.width.saturating_sub(rw + 2), height: inner_h };
 
     draw_rooms(f, app, rooms_area);
-    // divider
-    let dcol = if app.dragging_divider { ACCENT } else { FAINT };
-    for y in divider.y..divider.y + divider.height {
-        if let Some(c) = f.buffer_mut().cell_mut((divider.x, y)) {
-            c.set_symbol("│").set_style(Style::default().fg(dcol));
-        }
-    }
     app.hits.push((divider, Hit::Divider));
     draw_right(f, app, right);
+    draw_mouse_selection(f, app);
     draw_echo(f, app, echo);
     draw_popup(f, app, area);
     app.images.graphics = graphics_saved;
 }
 
-fn draw_title(f: &mut Frame, app: &App, area: Rect) {
-    let buf = f.buffer_mut();
-    buf.set_style(area, Style::default().bg(BAR_BG));
-    let mut spans = vec![
-        Span::styled(" iame ", Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)),
-        Span::styled(format!(" {} ", app.me), Style::default().fg(TEXT).bg(BAR_BG)),
-    ];
-    let (sym, col, txt) = match app.sync {
-        SyncStatus::Ok => ("●", GREEN, "online"),
-        SyncStatus::Connecting => ("◌", YELLOW, "connecting…"),
-        SyncStatus::Error => ("✗", RED, "offline — retrying"),
-    };
-    spans.push(Span::styled(format!(" {sym} {txt} "), Style::default().fg(col).bg(BAR_BG)));
-    match app.verified {
-        Some(true) => spans.push(Span::styled(" ✔ verified ", Style::default().fg(GREEN).bg(BAR_BG))),
-        Some(false) => spans.push(Span::styled(
-            " ⚠ unverified session: M-x verify / M-x recover ",
-            Style::default().fg(Color::Black).bg(YELLOW),
-        )),
-        None => {}
+/// Highlight the text selected with a mouse drag and, once the button is
+/// released, hand it to the primary selection.
+fn draw_mouse_selection(f: &mut Frame, app: &mut App) {
+    let Some(sel) = app.mouse_sel.as_ref() else { return };
+    if !sel.moved {
+        return;
     }
-    let unread: u64 = app
-        .rooms
-        .iter()
-        .filter(|r| r.id.as_str() != app.current.as_ref().map(|c| c.as_str()).unwrap_or(""))
-        .map(|r| r.unread)
-        .sum();
-    let left = Line::from(spans);
-    sl(buf, area.x, area.y, &left, area.width);
-    let right =
-        format!(" F1 help · M-x commands {}", if unread > 0 { format!("· ✉ {unread} ") } else { String::new() });
-    let rw = right.width() as u16;
-    if rw < area.width {
-        ss(buf, area.x + area.width - rw, area.y, &right, Style::default().fg(DIM).bg(BAR_BG));
+    let clip = sel.clip;
+    let (mut a, mut b) = (sel.anchor, sel.head);
+    if (b.1, b.0) < (a.1, a.0) {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let images = app.image_rects.clone();
+    let in_image =
+        |x: u16, y: u16| images.iter().any(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height);
+    let buf = f.buffer_mut();
+    let x_end = clip.x + clip.width; // exclusive
+    let mut rows: Vec<String> = Vec::new();
+    for y in a.1..=b.1 {
+        let from = if y == a.1 { a.0 } else { clip.x };
+        let to = if y == b.1 { b.0 + 1 } else { x_end };
+        let mut row = String::new();
+        let mut skip = 0usize;
+        let mut picture = false;
+        for x in from..to.min(x_end) {
+            if in_image(x, y) {
+                picture = true;
+                continue;
+            }
+            let cell = &mut buf[(x, y)];
+            if skip > 0 {
+                skip -= 1;
+            } else {
+                let sym = cell.symbol();
+                skip = sym.width().saturating_sub(1);
+                row.push_str(if sym.is_empty() { " " } else { sym });
+            }
+            cell.set_bg(th::sel());
+        }
+        let row = row.trim_end().to_string();
+        // rows that are only picture are left out of the text
+        if !(picture && row.trim().is_empty()) {
+            rows.push(row);
+        }
+    }
+    let text = rows.join("\n");
+    if app.mouse_sel.as_ref().map(|s| s.copy).unwrap_or(false) {
+        if let Some(s) = app.mouse_sel.as_mut() {
+            s.copy = false;
+        }
+        let text = text.trim_matches('\n').trim_start().to_string();
+        if !text.trim().is_empty() {
+            crate::app::copy_to_primary(&text);
+        }
+    }
+}
+
+fn draw_top(f: &mut Frame, app: &App, area: Rect) {
+    let buf = f.buffer_mut();
+    let mut left = vec![Span::styled(" iame ", th::badge())];
+    if app.verified == Some(false) {
+        left.push(Span::styled("  unverified session  ", fg(th::warm())));
+        left.push(Span::styled("M-x verify", th::key()));
+        left.push(Span::styled(" or ", muted()));
+        left.push(Span::styled("M-x recover", th::key()));
+    }
+    if !app.mouse_enabled {
+        left.push(Span::styled("  mouse released  ", fg(th::warm())));
+        left.push(Span::styled("F2", th::key()));
+        left.push(Span::styled(" to capture again", muted()));
+    }
+    let lw: usize = left.iter().map(|s| s.content.width()).sum();
+    sl(buf, area.x, area.y, &Line::from(left), area.width);
+
+    let (dot, word) = match app.sync {
+        SyncStatus::Ok => (th::good(), "online"),
+        SyncStatus::Connecting => (th::warm(), "connecting"),
+        SyncStatus::Error => (th::bad(), "offline"),
+    };
+    let mut right = vec![
+        Span::styled(app.me.to_string(), muted()),
+        Span::raw("   "),
+        Span::styled("●", fg(dot)),
+        Span::styled(format!(" {word}"), fg(th::subtle())),
+        Span::raw("   "),
+    ];
+    match app.verified {
+        Some(true) => right.push(Span::styled(" E2EE ", th::pill_ok())),
+        Some(false) => right.push(Span::styled(" E2EE ", th::pill_warn())),
+        None => right.push(Span::styled(" E2EE ", th::pill_off())),
+    }
+    right.push(Span::styled(format!("   {} ", Local::now().format("%a %d %b %H:%M")), fg(th::subtle())));
+    let mut rw: usize = right.iter().map(|s| s.content.width()).sum();
+    // drop the user id first, then the clock, when space runs out
+    if lw + rw + 2 > area.width as usize {
+        right.drain(0..2);
+        rw = right.iter().map(|s| s.content.width()).sum();
+    }
+    if lw + rw + 2 > area.width as usize {
+        right.pop();
+        rw = right.iter().map(|s| s.content.width()).sum();
+    }
+    if lw + rw + 2 <= area.width as usize {
+        sl(buf, area.x + area.width - rw as u16, area.y, &Line::from(right), rw as u16);
     }
 }
 
@@ -932,9 +1025,23 @@ enum RoomRow {
 fn draw_rooms(f: &mut Frame, app: &mut App, area: Rect) {
     app.hits.push((area, Hit::RoomListArea));
     let focused = app.focus == Focus::Rooms;
+    // title in the top border
+    {
+        let unread: u64 = app
+            .rooms
+            .iter()
+            .filter(|r| r.id.as_str() != app.current.as_ref().map(|c| c.as_str()).unwrap_or(""))
+            .map(|r| r.unread)
+            .sum();
+        let mut t = vec![Span::styled("Rooms", th::title(focused))];
+        if unread > 0 {
+            t.push(Span::styled(format!("  {unread}"), fg(th::accent())));
+            t.push(Span::styled(" unread", muted()));
+        }
+        border_title(f.buffer_mut(), area.x - 1, area.y - 1, area.width + 1, t);
+    }
     let previews = app.cfg.room_list_previews;
     let entry_h = if previews { 2 } else { 1 };
-    // build rows
     let mut rows: Vec<(RoomRow, u16)> = Vec::new();
     let mut last_kind = None;
     for (i, r) in app.rooms.iter().enumerate() {
@@ -948,15 +1055,19 @@ fn draw_rooms(f: &mut Frame, app: &mut App, area: Rect) {
         rows.push((RoomRow::Room(i), entry_h));
     }
     if app.rooms.is_empty() {
-        let msg = if app.sync == SyncStatus::Ok {
-            "  No rooms yet.\n  M-x join #room:server\n  M-x dm @user:server"
+        let lines = if app.sync == SyncStatus::Ok {
+            vec![
+                Line::from(Span::styled(" No rooms yet.", muted())),
+                Line::from(""),
+                Line::from(vec![Span::styled(" M-x join", th::key()), Span::styled("  #room:server", muted())]),
+                Line::from(vec![Span::styled(" M-x dm", th::key()), Span::styled("    @user:server", muted())]),
+            ]
         } else {
-            "  Loading rooms…"
+            vec![Line::from(Span::styled(" loading rooms…", muted()))]
         };
-        f.render_widget(Paragraph::new(msg).style(dim()), area);
+        f.render_widget(Paragraph::new(lines), Rect { y: area.y + 1, height: area.height.saturating_sub(1), ..area });
         return;
     }
-    // positions
     let mut ys = Vec::with_capacity(rows.len());
     let mut y = 0usize;
     for (_, h) in &rows {
@@ -986,9 +1097,6 @@ fn draw_rooms(f: &mut Frame, app: &mut App, area: Rect) {
     let mut avatar_draws: Vec<(String, Rect)> = Vec::new();
     for (idx, (row, h)) in rows.iter().enumerate() {
         let ry = ys[idx];
-        if ry + (*h as usize) <= scroll || ry >= scroll + height {
-            continue;
-        }
         // only draw entries that are fully visible (simplifies avatars)
         if ry < scroll || ry + *h as usize > scroll + height {
             continue;
@@ -999,11 +1107,8 @@ fn draw_rooms(f: &mut Frame, app: &mut App, area: Rect) {
             RoomRow::Header(k) => {
                 let n = app.rooms.iter().filter(|r| r.kind == *k).count();
                 let line = Line::from(vec![
-                    Span::styled(
-                        format!(" {}", k.title().to_uppercase()),
-                        Style::default().fg(DIM).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!(" {n}"), Style::default().fg(FAINT)),
+                    Span::styled(format!("  {}", k.title()), fg(th::subtle()).add_modifier(Modifier::BOLD)),
+                    Span::styled(format!("  {n}"), muted()),
                 ]);
                 sl(f.buffer_mut(), area.x, sy, &line, area.width);
             }
@@ -1012,110 +1117,90 @@ fn draw_rooms(f: &mut Frame, app: &mut App, area: Rect) {
                 let rect = Rect { x: area.x, y: sy, width: area.width, height: *h };
                 let is_cur = app.current.as_ref() == Some(&r.id);
                 let is_cursor = focused && app.room_cursor.as_ref() == Some(&r.id);
-                let bg = if is_cursor {
-                    CUR_BG
-                } else if is_cur {
-                    SEL_BG
-                } else {
-                    Color::Reset
-                };
-                if bg != Color::Reset {
-                    f.buffer_mut().set_style(rect, Style::default().bg(bg));
-                }
-                if is_cur {
-                    for yy in rect.y..rect.y + rect.height {
-                        if let Some(c) = f.buffer_mut().cell_mut((rect.x, yy)) {
-                            c.set_symbol("▌").set_fg(ACCENT);
-                        }
-                    }
+                let on_panel = is_cursor || (is_cur && !focused);
+                if on_panel {
+                    f.buffer_mut().set_style(rect, Style::default().bg(th::panel()));
                 }
                 app.hits.push((rect, Hit::Room(r.id.clone())));
                 let unread = r.unread > 0 || r.marked_unread || r.kind == RoomKind::Invite;
-                let name_style = if unread {
-                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                let name_style = if is_cur {
+                    fg(th::accent()).add_modifier(Modifier::BOLD)
+                } else if unread {
+                    th::bold()
                 } else {
-                    Style::default().fg(TEXT)
+                    th::text()
                 };
-                // badge
+                // right column: badge or time
                 let badge: Vec<Span<'static>> = if r.highlight > 0 {
-                    vec![Span::styled(
-                        format!(" @{} ", r.highlight),
-                        Style::default().fg(Color::Black).bg(RED).add_modifier(Modifier::BOLD),
-                    )]
+                    vec![Span::styled(format!("@{} ", r.highlight), fg(th::warm()).add_modifier(Modifier::BOLD))]
                 } else if r.unread > 0 {
-                    vec![Span::styled(
-                        format!(" {} ", r.unread),
-                        Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD),
-                    )]
+                    vec![Span::styled(format!("{} ", r.unread), fg(th::accent()).add_modifier(Modifier::BOLD))]
                 } else if r.marked_unread {
-                    vec![Span::styled(" ● ", Style::default().fg(ACCENT))]
+                    vec![Span::styled("● ", fg(th::accent()))]
                 } else if r.kind == RoomKind::Invite {
-                    vec![Span::styled(" new ", Style::default().fg(Color::Black).bg(GREEN))]
+                    vec![Span::styled("invite ", fg(th::accent2()))]
                 } else if previews {
-                    vec![Span::styled(fmt_short_ts(r.last_ts, &app.cfg.time_format) + " ", Style::default().fg(FAINT))]
+                    vec![Span::styled(fmt_short_ts(r.last_ts, &app.cfg.time_format) + " ", muted())]
                 } else {
                     vec![]
                 };
                 let badge_w: usize = badge.iter().map(|s| s.content.width()).sum();
-                let fav = if r.kind == RoomKind::Favourite { "★ " } else { "" };
+                let av_w = if previews && app.cfg.avatars { 7 } else { 2 };
+                let name_w = w.saturating_sub(av_w + badge_w + 1);
+                let mut l1 = vec![Span::raw(" ".repeat(av_w))];
+                l1.push(Span::styled(trunc_w(&r.name, name_w), name_style));
+                let used: usize = l1.iter().map(|s| s.content.width()).sum();
+                l1.push(Span::raw(" ".repeat(w.saturating_sub(used + badge_w))));
+                l1.extend(badge);
+                sl(f.buffer_mut(), area.x, sy, &Line::from(l1), area.width);
                 if previews {
-                    let av_w = if app.cfg.avatars { 6 } else { 2 };
-                    let name_w = w.saturating_sub(av_w + badge_w + 1);
-                    let mut l1 = vec![Span::raw(" ".repeat(av_w))];
-                    l1.push(Span::styled(trunc_w(&format!("{fav}{}", r.name), name_w), name_style));
-                    let used: usize = l1.iter().map(|s| s.content.width()).sum();
-                    l1.push(Span::raw(" ".repeat(w.saturating_sub(used + badge_w))));
-                    l1.extend(badge);
-                    sl(f.buffer_mut(), area.x, sy, &Line::from(l1), area.width);
-                    let prev_style = if unread { Style::default().fg(TEXT) } else { Style::default().fg(DIM) };
+                    let prev_style = if unread { fg(th::subtle()) } else { muted() };
                     let l2 = Line::from(vec![
                         Span::raw(" ".repeat(av_w)),
                         Span::styled(trunc_w(&r.preview, w.saturating_sub(av_w + 1)), prev_style),
                     ]);
                     sl(f.buffer_mut(), area.x, sy + 1, &l2, area.width);
-                    if app.cfg.avatars {
-                        let arect = Rect { x: area.x + 1, y: sy, width: 4, height: 2 };
-                        let color = user_color(r.id.as_str());
-                        let buf = f.buffer_mut();
-                        buf.set_style(arect, Style::default().bg(color));
-                        ss(
-                            buf,
-                            arect.x + 1,
-                            arect.y,
-                            initial(&r.name),
-                            Style::default().fg(Color::Black).bg(color).add_modifier(Modifier::BOLD),
-                        );
-                        if let Some(url) = &r.avatar {
-                            let key = format!("av:{url}");
-                            if app.images.image(&key).is_none() && app.images.want(&key) {
-                                app.image_sources
-                                    .insert(key.clone(), (MediaSource::Plain(url.clone()), Some((96, 96))));
-                            }
-                            if app.images.image(&key).is_some() {
-                                let buf = f.buffer_mut();
-                                buf.set_style(
-                                    arect,
-                                    Style::default().bg(if bg == Color::Reset { Color::Reset } else { bg }),
-                                );
-                                for yy in arect.y..arect.y + arect.height {
-                                    for xx in arect.x..arect.x + arect.width {
-                                        if let Some(c) = buf.cell_mut((xx, yy)) {
-                                            c.set_symbol(" ");
-                                        }
-                                    }
-                                }
-                                avatar_draws.push((key, arect));
-                            }
+                }
+                if is_cur {
+                    for yy in rect.y..rect.y + rect.height {
+                        f.buffer_mut()[(rect.x, yy)].set_symbol("▌").set_fg(th::accent());
+                    }
+                }
+                if previews && app.cfg.avatars {
+                    let arect = Rect { x: area.x + 2, y: sy, width: 4, height: 2 };
+                    app.image_rects.push(arect);
+                    let color = user_color(r.id.as_str());
+                    let tile = avatar_tile(&r.name, color);
+                    sl(f.buffer_mut(), arect.x - 1, sy, &Line::from(tile[0].clone()), 6);
+                    sl(f.buffer_mut(), arect.x - 1, sy + 1, &Line::from(tile[1].clone()), 6);
+                    if on_panel {
+                        // the tile's outer padding takes the row background
+                        f.buffer_mut()[(arect.x - 1, sy)].set_bg(th::panel());
+                        f.buffer_mut()[(arect.x - 1, sy + 1)].set_bg(th::panel());
+                        f.buffer_mut()[(arect.x + 4, sy)].set_bg(th::panel());
+                        f.buffer_mut()[(arect.x + 4, sy + 1)].set_bg(th::panel());
+                    }
+                    if is_cur {
+                        for yy in rect.y..rect.y + rect.height {
+                            f.buffer_mut()[(rect.x, yy)].set_symbol("▌").set_fg(th::accent());
                         }
                     }
-                } else {
-                    let name_w = w.saturating_sub(3 + badge_w);
-                    let mut l1 = vec![Span::raw("  ")];
-                    l1.push(Span::styled(trunc_w(&format!("{fav}{}", r.name), name_w), name_style));
-                    let used: usize = l1.iter().map(|s| s.content.width()).sum();
-                    l1.push(Span::raw(" ".repeat(w.saturating_sub(used + badge_w))));
-                    l1.extend(badge);
-                    sl(f.buffer_mut(), area.x, sy, &Line::from(l1), area.width);
+                    if let Some(url) = &r.avatar {
+                        let key = format!("av:{url}");
+                        if app.images.image(&key).is_none() && app.images.want(&key) {
+                            app.image_sources.insert(key.clone(), (MediaSource::Plain(url.clone()), Some((96, 96))));
+                        }
+                        if app.images.image(&key).is_some() {
+                            let buf = f.buffer_mut();
+                            let bg = if on_panel { th::panel() } else { ratatui::style::Color::Reset };
+                            for yy in arect.y..arect.y + arect.height {
+                                for xx in arect.x..arect.x + arect.width {
+                                    buf[(xx, yy)].set_symbol(" ").set_bg(bg);
+                                }
+                            }
+                            avatar_draws.push((key, arect));
+                        }
+                    }
                 }
             }
         }
@@ -1123,43 +1208,77 @@ fn draw_rooms(f: &mut Frame, app: &mut App, area: Rect) {
     for (key, rect) in avatar_draws {
         app.images.render(&key, (4, 2), rect, 0, f.buffer_mut(), true);
     }
-    // scrollbar hint
-    if total > height {
-        let frac = scroll as f64 / (total - height).max(1) as f64;
-        let y = area.y + ((area.height - 1) as f64 * frac).round() as u16;
-        if let Some(c) = f.buffer_mut().cell_mut((area.x + area.width - 1, y)) {
-            c.set_symbol("▐").set_fg(FAINT);
-        }
-    }
+    border_thumb(f.buffer_mut(), area.x - 1, area.y, area.height, total, scroll);
 }
 
 fn draw_call_bar(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(call) = app.call.as_ref() else { return };
     let connected = call.state == crate::call::CallState::Connected;
-    let col = if connected { GREEN } else { YELLOW };
+    let col = if connected { th::good() } else { th::warm() };
     let buf = f.buffer_mut();
-    buf.set_style(area, Style::default().bg(Color::Reset));
-    let text = format!(" ☎ {} ", call.status_text());
+    let text = format!(" ● {} ", call.status_text());
     let tw = text.width() as u16;
-    ss(buf, area.x, area.y, &text, Style::default().fg(col).add_modifier(Modifier::BOLD));
-    let mute_label = if call.muted { " Unmute " } else { " Mute " };
+    ss(buf, area.x, area.y, &text, fg(col));
+    buf[(area.x + 1, area.y)].set_fg(col);
+    let mute_label = if call.muted { " unmute " } else { " mute " };
     let mut x = area.x + tw + 1;
-    let mute = button(buf, x, area.y, mute_label, YELLOW);
+    let mute = button(buf, x, area.y, mute_label, th::pill_off());
     x += mute.width + 1;
-    let hang = button(buf, x, area.y, " Hang up ", RED);
+    let hang = button(buf, x, area.y, " hang up ", th::pill_bad());
     app.hits.push((mute, Hit::CallMute));
     app.hits.push((hang, Hit::CallHangup));
     app.hits.push((Rect { x: area.x, y: area.y, width: tw, height: 1 }, Hit::CallRoom));
-    let hint = "  C-c C-z mute · C-c C-h hang up";
-    if x + hang.width + (hint.width() as u16) < area.x + area.width {
-        ss(f.buffer_mut(), x + hang.width, area.y, hint, Style::default().fg(DIM));
+    let hint = vec![
+        Span::raw("   "),
+        Span::styled("C-c C-z", th::key()),
+        Span::styled(" mute   ", th::hint()),
+        Span::styled("C-c C-h", th::key()),
+        Span::styled(" hang up", th::hint()),
+    ];
+    let hw: usize = hint.iter().map(|s| s.content.width()).sum();
+    let x = x + hang.width;
+    if x + (hw as u16) < area.x + area.width {
+        sl(f.buffer_mut(), x, area.y, &Line::from(hint), hw as u16);
     }
 }
 
 fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
+    let focused = app.focus != Focus::Rooms;
+    let border_y = area.y - 1;
+    let entry = app.current.as_ref().and_then(|rid| app.rooms.iter().find(|r| &r.id == rid).cloned());
+    // title in the top border
+    {
+        let name = entry
+            .as_ref()
+            .map(|e| e.name.clone())
+            .or_else(|| app.current.as_ref().map(|r| r.to_string()))
+            .unwrap_or_else(|| "iame".into());
+        let mut t = vec![Span::styled(trunc_w(&name, (area.width as usize / 2).max(8)), th::title(focused))];
+        if let Some(e) = &entry {
+            let mut meta: Vec<String> = Vec::new();
+            if e.encrypted {
+                meta.push("encrypted".into());
+            }
+            if e.members > 2 {
+                meta.push(format!("{} members", e.members));
+            }
+            if !meta.is_empty() {
+                t.push(Span::styled(format!("  {}", meta.join(" · ")), muted()));
+            }
+            if !e.topic.is_empty() {
+                let used: usize = t.iter().map(|s| s.content.width()).sum();
+                let room = (area.width as usize).saturating_sub(used + 8);
+                if room > 8 {
+                    t.push(Span::styled("  ─ ", fg(th::frame())));
+                    t.push(Span::styled(trunc_w(&e.topic.replace('\n', " "), room), muted()));
+                }
+            }
+        }
+        border_title(f.buffer_mut(), area.x - 1, border_y, area.width + 1, t);
+    }
     let area = if app.call.is_some() {
         draw_call_bar(f, app, Rect { height: 1, ..area });
-        Rect { y: area.y + 1, height: area.height - 1, ..area }
+        Rect { y: area.y + 1, height: area.height.saturating_sub(1), ..area }
     } else {
         area
     };
@@ -1167,38 +1286,7 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
         draw_welcome(f, area);
         return;
     };
-    let entry = app.rooms.iter().find(|r| r.id == rid).cloned();
-    // header
-    let header = Rect { x: area.x, y: area.y, width: area.width, height: 1 };
-    {
-        let buf = f.buffer_mut();
-        buf.set_style(header, Style::default().bg(BAR_BG));
-        let name = entry.as_ref().map(|e| e.name.clone()).unwrap_or_else(|| rid.to_string());
-        let mut spans = vec![Span::styled(
-            format!(" {name} "),
-            Style::default().fg(Color::White).bg(BAR_BG).add_modifier(Modifier::BOLD),
-        )];
-        if let Some(e) = &entry {
-            if e.encrypted {
-                spans.push(Span::styled("🔒 ", Style::default().bg(BAR_BG)));
-            }
-            if e.members > 2 {
-                spans.push(Span::styled(format!("👥 {} ", e.members), Style::default().fg(DIM).bg(BAR_BG)));
-            }
-            if !e.topic.is_empty() {
-                let used: usize = spans.iter().map(|s| s.content.width()).sum();
-                spans.push(Span::styled(
-                    format!(
-                        "│ {}",
-                        trunc_w(&e.topic.replace('\n', " "), (area.width as usize).saturating_sub(used + 3))
-                    ),
-                    Style::default().fg(DIM).bg(BAR_BG),
-                ));
-            }
-        }
-        sl(buf, header.x, header.y, &Line::from(spans), header.width);
-    }
-    let body = Rect { x: area.x, y: area.y + 1, width: area.width, height: area.height - 1 };
+    let body = area;
 
     if entry.as_ref().map(|e| e.kind == RoomKind::Invite).unwrap_or(false) {
         draw_invite(f, app, body, entry.as_ref().unwrap());
@@ -1206,152 +1294,175 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
     }
 
     // composer layout
-    let comp_w = (body.width as usize).saturating_sub(3).max(4);
+    let comp_w = (body.width as usize).saturating_sub(4).max(4);
     app.composer_width = comp_w;
     let (clines, ccur) = app.composer.layout(comp_w);
     let comp_h = (clines.len() as u16).clamp(1, 8);
     let comp_area = Rect { x: body.x, y: body.y + body.height - comp_h, width: body.width, height: comp_h };
-    let border_y = comp_area.y - 1;
+    let rule_y = comp_area.y - 1;
     let tl_area = Rect { x: body.x, y: body.y, width: body.width, height: body.height.saturating_sub(comp_h + 1) };
 
     draw_timeline(f, app, tl_area, &rid);
 
-    // border line with mode / typing
+    // the rule between timeline and composer, joined to the frame
     {
-        let focused = app.focus == Focus::Composer && app.prompt.is_none();
-        let bcol = if focused { ACCENT } else { FAINT };
         let buf = f.buffer_mut();
-        let line_rect = Rect { x: body.x, y: border_y, width: body.width, height: 1 };
-        ss(buf, body.x, border_y, "─".repeat(body.width as usize), Style::default().fg(bcol));
-        let mut x = body.x + 1;
+        let st = fg(th::frame());
+        ss(buf, body.x, rule_y, "─".repeat(body.width as usize), st);
+        buf[(body.x - 1, rule_y)].set_symbol("├").set_style(st);
+        buf[(body.x + body.width, rule_y)].set_symbol("┤").set_style(st);
+        let mut left: Vec<Span<'static>> = Vec::new();
         match &app.mode {
             crate::app::ComposeMode::Reply { who, snippet, .. } => {
-                let s = format!(
-                    " ↩ Replying to {who}: {} (Esc cancels) ",
-                    trunc_w(snippet, (body.width as usize).saturating_sub(who.width() + 40))
-                );
-                ss(buf, x, border_y, &s, Style::default().fg(Color::Black).bg(ACCENT2));
-                x += s.width() as u16;
+                left.push(Span::styled("Replying to ", fg(th::accent2())));
+                left.push(Span::styled(who.clone(), fg(th::accent2()).add_modifier(Modifier::BOLD)));
+                left.push(Span::styled(
+                    format!("  {}", trunc_w(snippet, (body.width as usize).saturating_sub(who.width() + 50))),
+                    muted(),
+                ));
+                left.push(Span::styled("  C-g", th::key()));
+                left.push(Span::styled(" cancel", th::hint()));
             }
             crate::app::ComposeMode::Edit { snippet, .. } => {
-                let s = format!(
-                    " ✎ Editing: {} (Esc cancels) ",
-                    trunc_w(snippet, (body.width as usize).saturating_sub(40))
-                );
-                ss(buf, x, border_y, &s, Style::default().fg(Color::Black).bg(YELLOW));
-                x += s.width() as u16;
+                left.push(Span::styled("Editing", fg(th::warm()).add_modifier(Modifier::BOLD)));
+                left.push(Span::styled(
+                    format!("  {}", trunc_w(snippet, (body.width as usize).saturating_sub(40))),
+                    muted(),
+                ));
+                left.push(Span::styled("  C-g", th::key()));
+                left.push(Span::styled(" cancel", th::hint()));
             }
             _ => {}
         }
+        let lw: usize = left.iter().map(|s| s.content.width()).sum();
+        if !left.is_empty() {
+            border_title(buf, body.x - 1, rule_y, body.width, left);
+        }
+        let min_x = body.x + lw as u16 + 3;
         if let Some((names, _)) = app.typing.get(&rid)
             && !names.is_empty()
         {
             let t = match names.len() {
-                1 => format!(" {} is typing… ", names[0]),
-                2 => format!(" {} and {} are typing… ", names[0], names[1]),
-                _ => " several people are typing… ".to_string(),
+                1 => format!("{} is typing…", names[0]),
+                2 => format!("{} and {} are typing…", names[0], names[1]),
+                _ => "several people are typing…".to_string(),
             };
-            let tw = t.width() as u16;
-            let tx = (body.x + body.width).saturating_sub(tw + 1).max(x + 1);
-            ss(buf, tx, border_y, &t, Style::default().fg(ACCENT2).add_modifier(Modifier::ITALIC));
+            border_label_right(
+                buf,
+                body.x + body.width,
+                rule_y,
+                min_x,
+                &t,
+                fg(th::subtle()).add_modifier(Modifier::ITALIC),
+            );
         } else if let Some(v) = app.view()
             && v.scroll > 0
         {
-            let t = " ↓ more below — M-> or C-l jumps to latest ";
-            let tw = t.width() as u16;
-            let tx = (body.x + body.width).saturating_sub(tw + 1).max(x + 1);
-            ss(buf, tx, border_y, t, Style::default().fg(YELLOW));
+            border_label_right(buf, body.x + body.width, rule_y, min_x, "more below  M->", fg(th::warm()));
         }
-        let _ = line_rect;
     }
 
     // composer
     app.hits.push((
-        Rect { x: comp_area.x + 2, y: comp_area.y, width: comp_area.width.saturating_sub(2), height: comp_area.height },
+        Rect { x: comp_area.x + 3, y: comp_area.y, width: comp_area.width.saturating_sub(3), height: comp_area.height },
         Hit::Composer,
     ));
     let focused = app.focus == Focus::Composer && app.prompt.is_none() && app.popup.is_none();
     let buf = f.buffer_mut();
     ss(
         buf,
-        comp_area.x,
+        comp_area.x + 1,
         comp_area.y,
-        "❯ ",
-        Style::default().fg(if focused { ACCENT } else { FAINT }).add_modifier(Modifier::BOLD),
+        "›",
+        if focused { fg(th::accent()).add_modifier(Modifier::BOLD) } else { fg(th::frame()) },
     );
     let scroll = ccur.1.saturating_sub(comp_h as usize - 1);
     if app.composer.is_empty() {
         let name = entry.as_ref().map(|e| e.name.clone()).unwrap_or_default();
-        let ph = format!("Message {name}…  (Enter send · M-Enter newline · /help)");
-        ss(buf, comp_area.x + 2, comp_area.y, trunc_w(&ph, comp_w), Style::default().fg(FAINT));
+        ss(buf, comp_area.x + 3, comp_area.y, trunc_w(&format!("Message {name}"), comp_w), muted());
     } else {
         let region = app.composer.region();
         for (i, (text, (s, _e))) in clines.iter().enumerate().skip(scroll).take(comp_h as usize) {
             let y = comp_area.y + (i - scroll) as u16;
             if let Some((ra, rb)) = region {
                 // render char by char with region highlight
-                let mut x = comp_area.x + 2;
+                let mut x = comp_area.x + 3;
                 let mut pos = *s;
                 for ch in text.chars() {
-                    let st = if pos >= ra && pos < rb { Style::default().bg(CUR_BG) } else { Style::default() };
-                    ss(buf, x, y, ch.to_string(), st.fg(TEXT));
+                    let st = if pos >= ra && pos < rb { Style::default().bg(th::sel()) } else { Style::default() };
+                    ss(buf, x, y, ch.to_string(), st);
                     x += ch.width().unwrap_or(0) as u16;
                     pos += ch.len_utf8();
                 }
             } else {
-                ss(buf, comp_area.x + 2, y, text, Style::default().fg(TEXT));
+                ss(buf, comp_area.x + 3, y, text, th::text());
             }
         }
     }
     if focused {
-        let cx = comp_area.x + 2 + ccur.0 as u16;
+        let cx = comp_area.x + 3 + ccur.0 as u16;
         let cy = comp_area.y + (ccur.1 - scroll) as u16;
         f.set_cursor_position((cx.min(comp_area.x + comp_area.width - 1), cy));
     }
 }
 
+/// Key/description pairs laid out in rows: key in accent, text muted.
+fn key_lines(pairs: &[(&str, &str)], key_w: usize, indent: usize) -> Vec<Line<'static>> {
+    pairs
+        .iter()
+        .map(|(k, d)| {
+            Line::from(vec![
+                Span::raw(" ".repeat(indent)),
+                Span::styled(format!("{k:<key_w$}"), th::key()),
+                Span::styled(d.to_string(), th::hint()),
+            ])
+        })
+        .collect()
+}
+
 fn draw_welcome(f: &mut Frame, area: Rect) {
-    let text = vec![
-        Line::from(""),
-        Line::from(Span::styled("  Welcome to iame", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
-        Line::from(""),
-        Line::from("  Pick a room on the left (click, or C-x b to search)."),
-        Line::from(""),
-        Line::from(Span::styled("  C-x b    switch room          M-x      run a command", dim())),
-        Line::from(Span::styled("  C-x o    cycle focus          F1       all key bindings", dim())),
-        Line::from(Span::styled("  M-↑/M-↓  previous/next room   C-x C-c  quit", dim())),
+    let pairs = [
+        ("C-x b", "switch room"),
+        ("M-↑ M-↓", "previous / next room"),
+        ("C-x o", "cycle focus"),
+        ("M-x", "run a command"),
+        ("F1", "all key bindings"),
+        ("C-x C-c", "quit"),
     ];
-    f.render_widget(Paragraph::new(text), area);
+    let w = 40u16.min(area.width);
+    let h = pairs.len() as u16 + 4;
+    let r = Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + area.height.saturating_sub(h) / 3,
+        width: w,
+        height: h.min(area.height),
+    };
+    let mut lines = vec![
+        Line::from(Span::styled("iame", fg(th::accent()).add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled("Pick a room on the left to start.", muted())),
+        Line::from(""),
+    ];
+    lines.extend(key_lines(&pairs, 10, 0));
+    f.render_widget(Paragraph::new(lines), r);
 }
 
 fn draw_invite(f: &mut Frame, app: &mut App, area: Rect, e: &crate::matrix::RoomEntry) {
     let w = 56.min(area.width.saturating_sub(4));
     let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + area.height / 3, width: w, height: 7 };
-    let block = WBlock::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT));
+    let block = popup_block("Invitation");
     let inner = block.inner(r);
     f.render_widget(Clear, r);
     f.render_widget(block, r);
     let lines = vec![
-        Line::from(Span::styled(
-            format!("You've been invited to {}", e.name),
-            Style::default().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(e.preview.clone(), dim())),
-        Line::from(""),
+        Line::from(vec![Span::styled(" You are invited to ", th::text()), Span::styled(e.name.clone(), th::bold())]),
+        Line::from(Span::styled(format!(" {}", e.preview), muted())),
     ];
     f.render_widget(Paragraph::new(lines), inner);
-    let by = inner.y + 3;
-    let acc = " Accept (a) ";
-    let dec = " Decline (d) ";
-    let ax = inner.x + 2;
-    let dx = ax + acc.width() as u16 + 3;
-    ss(f.buffer_mut(), ax, by, acc, Style::default().fg(Color::Black).bg(GREEN).add_modifier(Modifier::BOLD));
-    ss(f.buffer_mut(), dx, by, dec, Style::default().fg(Color::Black).bg(RED).add_modifier(Modifier::BOLD));
-    app.hits.push((Rect { x: ax, y: by, width: acc.width() as u16, height: 1 }, Hit::InviteAccept));
-    app.hits.push((Rect { x: dx, y: by, width: dec.width() as u16, height: 1 }, Hit::InviteDecline));
+    let by = inner.y + inner.height - 1;
+    let a = button(f.buffer_mut(), inner.x + 1, by, " Accept  a ", th::pill_ok());
+    let d = button(f.buffer_mut(), a.x + a.width + 2, by, " Decline  d ", th::pill_bad());
+    app.hits.push((a, Hit::InviteAccept));
+    app.hits.push((d, Hit::InviteDecline));
 }
 
 fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect, rid: &matrix_sdk::ruma::OwnedRoomId) {
@@ -1360,7 +1471,7 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect, rid: &matrix_sdk::rum
         return;
     }
     let Some(view) = app.views.get(rid) else {
-        f.render_widget(Paragraph::new("  ⏳ Opening room…").style(dim()), area);
+        f.render_widget(Paragraph::new("  opening room…").style(muted()), area);
         return;
     };
     let items: Vec<Arc<TimelineItem>> = view.items.iter().cloned().collect();
@@ -1392,19 +1503,15 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect, rid: &matrix_sdk::rum
         total += h;
         blocks.push(b);
         let need_sel = ensure && sel_idx.is_some() && sel_range.is_none();
-        if total >= scroll + height + 2 && !need_sel {
-            reached_top = i == 0;
-            if i > 0 {
-                reached_top = false;
-                break;
-            }
+        if total >= scroll + height + 2 && !need_sel && i > 0 {
+            reached_top = false;
+            break;
         }
     }
     if paginating && reached_top {
-        // loading indicator as a pseudo block
         blocks.push(TBlock {
             item: None,
-            lines: vec![Line::from(Span::styled("  ⏳ Loading history…", dim()))],
+            lines: vec![Line::from(Span::styled("  loading history…", muted()))],
             imgs: vec![],
             media_rows: None,
             selectable: false,
@@ -1419,7 +1526,6 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect, rid: &matrix_sdk::rum
             scroll = hi.saturating_sub(height).min(lo);
         }
     }
-    // clamp
     let max_scroll = total.saturating_sub(height);
     if scroll > max_scroll && reached_top {
         scroll = max_scroll;
@@ -1440,7 +1546,6 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect, rid: &matrix_sdk::rum
         let h = b.lines.len();
         let block_bottom = off;
         off += h;
-        // row r (0 = top) has from-bottom index fb = block_bottom + h-1-r
         let first_vis_fb = scroll;
         let last_vis_fb = scroll + height; // exclusive
         if block_bottom >= last_vis_fb || block_bottom + h <= first_vis_fb {
@@ -1459,12 +1564,7 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect, rid: &matrix_sdk::rum
         let rect = Rect { x: area.x, y: min_y, width: area.width, height: max_y - min_y + 1 };
         let selected = b.item.is_some() && b.item == sel_idx;
         if selected {
-            f.buffer_mut().set_style(rect, Style::default().bg(SEL_BG));
-            for y in rect.y..rect.y + rect.height {
-                if let Some(c) = f.buffer_mut().cell_mut((area.x, y)) {
-                    c.set_symbol("▎").set_fg(ACCENT);
-                }
-            }
+            f.buffer_mut().set_style(rect, Style::default().bg(th::panel()));
         }
         if let Some(i) = b.item
             && b.selectable
@@ -1472,19 +1572,12 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect, rid: &matrix_sdk::rum
             app.hits.push((rect, Hit::TimelineItem(i)));
         }
         for (r, y) in &visible_rows {
-            let mut line = b.lines[*r].clone();
-            if selected {
-                // keep the selection marker
-                if let Some(first) = line.spans.first_mut()
-                    && first.content.starts_with(' ')
-                {
-                    let rest: String = first.content.chars().skip(1).collect();
-                    first.content = rest.into();
-                    sl(f.buffer_mut(), area.x + 1, *y, &line, area.width - 1);
-                    continue;
-                }
+            sl(f.buffer_mut(), area.x, *y, &b.lines[*r], area.width);
+        }
+        if selected {
+            for y in rect.y..rect.y + rect.height {
+                f.buffer_mut()[(area.x, y)].set_symbol("▌").set_fg(th::accent());
             }
-            sl(f.buffer_mut(), area.x, *y, &line, area.width);
         }
         if let (Some(i), Some((ms, me))) = (b.item, b.media_rows) {
             let rows: Vec<u16> = visible_rows.iter().filter(|(r, _)| *r >= ms && *r < me).map(|x| x.1).collect();
@@ -1510,63 +1603,66 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect, rid: &matrix_sdk::rum
         }
     }
     for (key, size, r, clip, crop) in img_draws {
+        app.image_rects.push(r);
         app.images.render(&key, size, r, clip, f.buffer_mut(), crop);
     }
-    // scroll position indicator
-    if total > height {
-        let max = total - height;
-        let frac = 1.0 - (scroll.min(max) as f64 / max.max(1) as f64);
-        let y = area.y + ((area.height - 1) as f64 * frac).round() as u16;
-        if let Some(c) = f.buffer_mut().cell_mut((area.x + area.width - 1, y)) {
-            c.set_symbol("▐").set_fg(FAINT);
-        }
+    // scroll thumb on the right frame line (the view is anchored at the bottom)
+    if reached_top || total > height {
+        let est_total = if reached_top { total } else { total.max(scroll + height * 2) };
+        let top = est_total.saturating_sub(height).saturating_sub(scroll);
+        border_thumb(f.buffer_mut(), area.x + area.width, area.y, area.height, est_total, top);
     }
+}
+
+/// A hint line: `key desc   key desc …` with keys in the accent colour.
+fn hint_line(pairs: &[(&str, &str)]) -> Line<'static> {
+    let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    for (i, (k, d)) in pairs.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("   "));
+        }
+        spans.push(Span::styled(k.to_string(), th::key()));
+        spans.push(Span::styled(format!(" {d}"), th::hint()));
+    }
+    Line::from(spans)
 }
 
 fn draw_echo(f: &mut Frame, app: &mut App, area: Rect) {
     let buf = f.buffer_mut();
-    buf.set_style(area, Style::default().bg(Color::Reset));
     if let Some(is) = &app.isearch {
         let label = is.label();
         let mut spans = vec![
             Span::styled(
                 label.clone(),
-                Style::default().fg(if is.failing { RED } else { ACCENT }).add_modifier(Modifier::BOLD),
+                fg(if is.failing { th::bad() } else { th::accent() }).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(is.query().to_string(), Style::default().fg(TEXT)),
+            Span::styled(is.query().to_string(), th::text()),
         ];
-        let status = if is.loading {
-            "  [searching older messages…]"
+        if is.loading {
+            spans.push(Span::styled("   searching older messages…", muted()));
         } else if is.at_beginning {
-            "  [beginning of history]"
+            spans.push(Span::styled("   beginning of history", muted()));
         } else if is.query().is_empty() {
-            "  (type to search · C-r older · C-s newer · Enter select · C-g cancel)"
-        } else {
-            ""
-        };
-        spans.push(Span::styled(status, Style::default().fg(DIM)));
+            let h = hint_line(&[("C-r", "older"), ("C-s", "newer"), ("RET", "select"), ("C-g", "cancel")]);
+            spans.push(Span::raw("  "));
+            spans.extend(h.spans);
+        }
         let cx = area.x + (label.width() + is.query().width()) as u16;
         sl(buf, area.x, area.y, &Line::from(spans), area.width);
         f.set_cursor_position((cx.min(area.x + area.width - 1), area.y));
         return;
     }
     if let Some(p) = &app.prompt {
-        let label = Span::styled(p.label.clone(), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
-        let lw = p.label.width() as u16;
+        let label = Span::styled(format!(" {}", p.label), fg(th::accent()).add_modifier(Modifier::BOLD));
+        let lw = p.label.width() as u16 + 1;
         let avail = area.width.saturating_sub(lw + 1) as usize;
         let (lines, cur) = p.editor.layout(10_000);
         let text = lines.first().map(|l| l.0.clone()).unwrap_or_default();
         let skip = cur.0.saturating_sub(avail.saturating_sub(1));
         let shown: String = text.chars().skip(skip).collect();
-        sl(
-            buf,
-            area.x,
-            area.y,
-            &Line::from(vec![label, Span::styled(trunc_w(&shown, avail), Style::default().fg(TEXT))]),
-            area.width,
-        );
+        sl(buf, area.x, area.y, &Line::from(vec![label, Span::styled(trunc_w(&shown, avail), th::text())]), area.width);
         f.set_cursor_position((area.x + lw + (cur.0 - skip) as u16, area.y));
-        // completions popup
+        // completions list above the prompt
         if !p.completions.is_empty() {
             let n = p.completions.len().min(12);
             let sel = p.comp_index;
@@ -1577,28 +1673,28 @@ fn draw_echo(f: &mut Frame, app: &mut App, area: Rect) {
                 .map(|c| c.replace('\t', "  ").width())
                 .max()
                 .unwrap_or(10)
-                .min(area.width as usize - 4) as u16
-                + 4;
-            let r = Rect { x: area.x, y: area.y.saturating_sub(n as u16 + 2), width: w, height: n as u16 + 2 };
+                .min(area.width as usize - 6) as u16
+                + 6;
+            let r = Rect { x: area.x, y: area.y.saturating_sub(n as u16 + 2), width: w.max(24), height: n as u16 + 2 };
             f.render_widget(Clear, r);
             let title = match p.kind {
-                PromptKind::Command => " commands · Tab complete · ↑↓ select ",
-                PromptKind::React => " reactions ",
+                PromptKind::Command => "Commands",
+                PromptKind::React => "Reactions",
                 PromptKind::Recover => "",
             };
-            let block = WBlock::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(FAINT))
-                .title(Span::styled(title, dim()));
+            let block = popup_block(title);
             let inner = block.inner(r);
             f.render_widget(block, r);
             for (row, (i, c)) in p.completions.iter().enumerate().skip(start).take(n).enumerate() {
                 let (a, b) = c.split_once('\t').unwrap_or((c.as_str(), ""));
-                let st = if Some(i) == sel { Style::default().bg(CUR_BG) } else { Style::default() };
+                let selected = Some(i) == sel;
+                let st = if selected { Style::default().bg(th::panel()) } else { Style::default() };
                 let line = Line::from(vec![
-                    Span::styled(format!(" {a}"), st.fg(TEXT).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!("  {b}"), st.fg(DIM)),
+                    Span::styled(
+                        format!(" {a}"),
+                        if selected { st.fg(th::accent()).add_modifier(Modifier::BOLD) } else { st },
+                    ),
+                    Span::styled(format!("  {b}"), st.fg(th::muted())),
                 ]);
                 let y = inner.y + row as u16;
                 f.buffer_mut().set_style(Rect { x: inner.x, y, width: inner.width, height: 1 }, st);
@@ -1608,32 +1704,35 @@ fn draw_echo(f: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
     if let Some(s) = &app.status {
-        let st = if s.error { Style::default().fg(RED) } else { Style::default().fg(GREEN) };
+        let st = if s.error { fg(th::bad()) } else { fg(th::good()) };
         ss(buf, area.x + 1, area.y, trunc_w(&s.text, area.width as usize - 2), st);
         return;
     }
-    let hint = match app.focus {
-        Focus::Composer => {
-            "Enter send · M-Enter newline · ↑ select messages · Tab complete · C-x b rooms · M-x commands · F1 help"
-        }
-        Focus::Timeline => {
-            "↑↓ select · r reply · e edit · t react · 1-8 quick react · Enter open · s save · y copy · d delete · i info · Esc back"
-        }
-        Focus::Rooms => "↑↓ move · Enter open · s search · Tab next pane · right-click for menu",
+    let pairs: &[(&str, &str)] = match app.focus {
+        Focus::Composer => &[
+            ("RET", "send"),
+            ("M-RET", "newline"),
+            ("↑", "messages"),
+            ("TAB", "complete"),
+            ("C-x b", "rooms"),
+            ("M-x", "commands"),
+            ("F1", "help"),
+        ],
+        Focus::Timeline => &[
+            ("↑↓", "select"),
+            ("r", "reply"),
+            ("e", "edit"),
+            ("t", "react"),
+            ("RET", "open"),
+            ("s", "save"),
+            ("y", "copy"),
+            ("d", "delete"),
+            ("i", "details"),
+            ("ESC", "back"),
+        ],
+        Focus::Rooms => &[("↑↓", "move"), ("RET", "open"), ("s", "search"), ("TAB", "next pane"), ("F1", "help")],
     };
-    let mut spans: Vec<Span> = vec![Span::raw(" ")];
-    if !app.mouse_enabled {
-        spans.push(Span::styled("[mouse off: F2] ", Style::default().fg(YELLOW)));
-    }
-    for (i, seg) in hint.split(" · ").enumerate() {
-        if i > 0 {
-            spans.push(Span::styled(" · ", Style::default().fg(FAINT)));
-        }
-        let (k, d) = seg.split_once(' ').unwrap_or((seg, ""));
-        spans.push(Span::styled(k.to_string(), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
-        spans.push(Span::styled(format!(" {d}"), Style::default().fg(DIM)));
-    }
-    sl(buf, area.x, area.y, &Line::from(spans), area.width);
+    sl(buf, area.x, area.y, &hint_line(pairs), area.width);
 }
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
@@ -1643,15 +1742,16 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 fn popup_block(title: &str) -> WBlock<'static> {
-    WBlock::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT))
-        .title(Span::styled(format!(" {} ", clean(title)), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)))
+    let b = WBlock::default().borders(Borders::ALL).border_type(BorderType::Plain).border_style(fg(th::accent()));
+    if title.is_empty() {
+        b
+    } else {
+        b.title(Span::styled(format!(" {} ", clean(title)), fg(th::accent()).add_modifier(Modifier::BOLD)))
+    }
 }
 
-fn button(buf: &mut Buffer, x: u16, y: u16, label: &str, bg: Color) -> Rect {
-    ss(buf, x, y, label, Style::default().fg(Color::Black).bg(bg).add_modifier(Modifier::BOLD));
+fn button(buf: &mut Buffer, x: u16, y: u16, label: &str, st: Style) -> Rect {
+    ss(buf, x, y, label, st);
     Rect { x, y, width: label.width() as u16, height: 1 }
 }
 
@@ -1675,11 +1775,12 @@ COMPOSER (Emacs editing)
 
 MESSAGE ACTIONS (C-c prefix works anywhere; single keys in the timeline)
   C-c C-r  r   reply             C-c C-e  e   edit (your last message)
-  C-c C-t  t   react…            1-8          quick reaction 👍❤️😂🎉😮😢🙏👀
+  C-c C-t  t   react…            1-8          quick reactions (listed below)
   C-c C-o  ⏎   open attachment   C-c C-s  s   save attachment
   C-c C-d  d   delete            y / M-w      copy text      i  details
   C-c C-u      upload a file     C-c C-k      cancel reply/edit
   C-c C-v      verify session    C-c C-m      mark room read
+  quick reactions 1-8:  {QUICK}
 
 CALLS (1:1 direct chats; video opens an OpenGL window)
   C-c C-p  voice call      C-c C-w  video call     C-c C-h  hang up
@@ -1693,7 +1794,9 @@ SEARCH (messages in the current room; loads older history as needed)
 MOUSE
   click room → open · click message → select · double-click / click image → open
   right-click message or room → context menu · wheel → scroll
-  drag the divider to resize · middle-click composer → yank · F2 to select text
+  drag → select text into the primary selection (X11 / Wayland)
+  middle-click → paste the primary selection into the composer or prompt
+  drag the divider to resize · F2 hands the mouse back to the terminal
 
 COMMANDS (type /cmd in the composer or M-x cmd)
 "#;
@@ -1704,7 +1807,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, area: Rect) {
         Popup::RoomSwitcher { editor, selected } => {
             let matches = app.switcher_matches(editor.text());
             let n = matches.len().min(14);
-            let r = centered(area, 70, n as u16 + 4);
+            let r = centered(area, 72, n as u16 + 4);
             f.render_widget(Clear, r);
             f.render_widget(popup_block("Switch room"), r);
             app.hits.push((r, Hit::PopupArea));
@@ -1715,33 +1818,39 @@ fn draw_popup(f: &mut Frame, app: &mut App, area: Rect) {
                 inner.x,
                 inner.y,
                 &Line::from(vec![
-                    Span::styled(" ❯ ", Style::default().fg(ACCENT)),
-                    Span::styled(editor.text().to_string(), Style::default().fg(TEXT)),
+                    Span::styled(" › ", fg(th::accent()).add_modifier(Modifier::BOLD)),
+                    Span::styled(editor.text().to_string(), th::text()),
                 ]),
                 inner.width,
             );
             f.set_cursor_position((inner.x + 3 + cur.0 as u16, inner.y));
+            let rule = "─".repeat(inner.width as usize);
+            ss(f.buffer_mut(), inner.x, inner.y + 1, &rule, fg(th::frame()));
             let selected = (*selected).min(matches.len().saturating_sub(1));
             let start = selected.saturating_sub(n.saturating_sub(1));
             for (row, &ri) in matches.iter().skip(start).take(n).enumerate() {
                 let room = &app.rooms[ri];
                 let y = inner.y + 2 + row as u16;
-                let st = if start + row == selected { Style::default().bg(CUR_BG) } else { Style::default() };
+                let is_sel = start + row == selected;
+                let st = if is_sel { Style::default().bg(th::panel()) } else { Style::default() };
                 let rr = Rect { x: inner.x, y, width: inner.width, height: 1 };
                 f.buffer_mut().set_style(rr, st);
-                let mut spans = vec![Span::styled(
-                    format!(" {} ", trunc_w(&room.name, 30)),
-                    st.fg(TEXT).add_modifier(Modifier::BOLD),
-                )];
+                let name_st = if is_sel { st.fg(th::accent()).add_modifier(Modifier::BOLD) } else { st };
+                let mut spans = vec![Span::styled(format!(" {:<30} ", trunc_w(&room.name, 30)), name_st)];
                 if room.unread > 0 {
-                    spans.push(Span::styled(format!("({}) ", room.unread), st.fg(ACCENT)));
+                    spans.push(Span::styled(format!("{:>3}  ", room.unread), st.fg(th::accent())));
+                } else {
+                    spans.push(Span::styled("     ", st));
                 }
                 let used: usize = spans.iter().map(|s| s.content.width()).sum();
                 spans.push(Span::styled(
                     trunc_w(&room.preview, (inner.width as usize).saturating_sub(used + 1)),
-                    st.fg(DIM),
+                    st.fg(th::muted()),
                 ));
                 sl(f.buffer_mut(), inner.x, y, &Line::from(spans), inner.width);
+                if is_sel {
+                    f.buffer_mut()[(inner.x, y)].set_symbol("▌").set_fg(th::accent());
+                }
                 app.hits.push((rr, Hit::PopupItem(start + row)));
             }
         }
@@ -1752,20 +1861,14 @@ fn draw_popup(f: &mut Frame, app: &mut App, area: Rect) {
             let y = (*y).min(area.height.saturating_sub(h));
             let r = Rect { x, y, width: w, height: h };
             f.render_widget(Clear, r);
-            f.render_widget(
-                WBlock::default()
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(Style::default().fg(ACCENT)),
-                r,
-            );
+            f.render_widget(popup_block(""), r);
             app.hits.push((r, Hit::PopupArea));
             for (i, it) in items.iter().enumerate() {
                 let rr = Rect { x: r.x + 1, y: r.y + 1 + i as u16, width: w - 2, height: 1 };
                 let st = if i == *selected {
-                    Style::default().bg(CUR_BG).fg(Color::White)
+                    Style::default().bg(th::panel()).fg(th::accent()).add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(TEXT)
+                    th::text()
                 };
                 f.buffer_mut().set_style(rr, st);
                 ss(f.buffer_mut(), rr.x + 1, rr.y, &it.label, st);
@@ -1775,26 +1878,36 @@ fn draw_popup(f: &mut Frame, app: &mut App, area: Rect) {
         Popup::Help { scroll } => {
             let r = centered(area, 90, area.height.saturating_sub(4));
             f.render_widget(Clear, r);
-            let mut text = HELP.to_string();
+            let quick: Vec<String> = crate::app::QUICK_REACTIONS.iter().map(|r| clean(r)).collect();
+            let mut text = HELP.replace("{QUICK}", &quick.join(" "));
             for (c, d) in crate::app::COMMANDS {
                 text.push_str(&format!("  {c:<16} {d}\n"));
             }
-            text.push_str("\nPress Esc to close, ↑↓/PgUp/PgDn to scroll.");
             let lines: Vec<Line> = text
                 .lines()
                 .map(|l| {
                     if !l.starts_with(' ') && !l.is_empty() {
-                        Line::from(Span::styled(clean(l), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)))
+                        Line::from(Span::styled(clean(l), fg(th::accent()).add_modifier(Modifier::BOLD)))
                     } else {
-                        Line::from(Span::styled(clean(l), Style::default().fg(TEXT)))
+                        Line::from(Span::styled(clean(l), th::text()))
                     }
                 })
                 .collect();
             app.hits.push((r, Hit::PopupArea));
-            f.render_widget(Paragraph::new(lines).block(popup_block("iame help")).scroll((*scroll, 0)), r);
+            f.render_widget(
+                Paragraph::new(lines)
+                    .block(popup_block("Help").padding(ratatui::widgets::Padding::horizontal(1)))
+                    .scroll((*scroll, 0)),
+                r,
+            );
+            let hint = hint_line(&[("↑↓ PgUp PgDn", "scroll"), ("ESC", "close")]);
+            let hw = hint.width() as u16 + 1;
+            if hw + 4 < r.width {
+                sl(f.buffer_mut(), r.x + r.width - hw - 2, r.y + r.height - 1, &hint, hw);
+            }
         }
         Popup::Confirm { question, .. } => {
-            let r = centered(area, (question.width() as u16 + 6).max(36), 6);
+            let r = centered(area, (question.width() as u16 + 6).max(40), 6);
             f.render_widget(Clear, r);
             f.render_widget(popup_block("Confirm"), r);
             app.hits.push((r, Hit::PopupArea));
@@ -1803,57 +1916,51 @@ fn draw_popup(f: &mut Frame, app: &mut App, area: Rect) {
                 Rect { x: r.x + 2, y: r.y + 1, width: r.width - 4, height: 2 },
             );
             let by = r.y + r.height - 2;
-            let a = button(f.buffer_mut(), r.x + 2, by, " Yes (y) ", GREEN);
-            let b = button(f.buffer_mut(), a.x + a.width + 2, by, " No (n) ", RED);
+            let a = button(f.buffer_mut(), r.x + 2, by, " Yes  y ", th::pill_info());
+            let b = button(f.buffer_mut(), a.x + a.width + 2, by, " No  n ", th::pill_off());
             app.hits.push((a, Hit::PopupItem(0)));
             app.hits.push((b, Hit::PopupItem(1)));
         }
         Popup::Info { title, text } => {
             let w = text.lines().map(|l| l.width()).max().unwrap_or(20) as u16 + 6;
             let h = text.lines().count() as u16 + 4;
-            let r = centered(area, w.max(30), h);
+            let r = centered(area, w.max(32), h);
             f.render_widget(Clear, r);
             app.hits.push((r, Hit::PopupArea));
             let mut lines: Vec<Line> = text.lines().map(|l| Line::from(format!(" {}", clean(l)))).collect();
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(" press any key to close", dim())));
+            lines.push(Line::from(Span::styled(" any key closes", muted())));
             f.render_widget(Paragraph::new(lines).block(popup_block(title)), r);
         }
         Popup::VerifyRequest { who, .. } => {
             let r = centered(area, 60, 7);
             f.render_widget(Clear, r);
-            f.render_widget(popup_block("🔐 Verification request"), r);
+            f.render_widget(popup_block("Verification request"), r);
             app.hits.push((r, Hit::PopupArea));
-            let t = format!("{who} wants to verify this session.\nAccept and compare emojis?");
+            let t = format!("{who} wants to verify this session.\nAccept and compare the emoji?");
             f.render_widget(Paragraph::new(t), Rect { x: r.x + 2, y: r.y + 1, width: r.width - 4, height: 2 });
             let by = r.y + r.height - 2;
-            let a = button(f.buffer_mut(), r.x + 2, by, " Accept (y) ", GREEN);
-            let b = button(f.buffer_mut(), a.x + a.width + 2, by, " Decline (n) ", RED);
+            let a = button(f.buffer_mut(), r.x + 2, by, " Accept  y ", th::pill_ok());
+            let b = button(f.buffer_mut(), a.x + a.width + 2, by, " Decline  n ", th::pill_off());
             app.hits.push((a, Hit::PopupItem(0)));
             app.hits.push((b, Hit::PopupItem(1)));
         }
         Popup::VerifyEmoji { emojis, decimals, .. } => {
             let r = centered(area, 86, 11);
             f.render_widget(Clear, r);
-            f.render_widget(popup_block("🔐 Compare emojis"), r);
+            f.render_widget(popup_block("Compare"), r);
             app.hits.push((r, Hit::PopupArea));
             let inner = Rect { x: r.x + 2, y: r.y + 1, width: r.width - 4, height: r.height - 2 };
             ss(
                 f.buffer_mut(),
                 inner.x,
                 inner.y,
-                "Confirm the other device shows the same emojis, in the same order:",
-                Style::default().fg(TEXT),
+                "Confirm that the other device shows the same, in the same order:",
+                th::text(),
             );
             if emojis.is_empty() {
                 if let Some((a, b, c)) = decimals {
-                    ss(
-                        f.buffer_mut(),
-                        inner.x + 2,
-                        inner.y + 2,
-                        format!("{a}  {b}  {c}"),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    );
+                    ss(f.buffer_mut(), inner.x + 2, inner.y + 2, format!("{a}  {b}  {c}"), th::bold());
                 }
             } else {
                 let col_w = (inner.width / 7).max(8);
@@ -1868,38 +1975,34 @@ fn draw_popup(f: &mut Frame, app: &mut App, area: Rect) {
                             x + col_w.saturating_sub(3) / 2,
                             inner.y + 2,
                             format!("{}.", i + 1),
-                            Style::default().fg(DIM),
+                            muted(),
                         );
                     }
                     let d = trunc_w(desc, col_w as usize - 1);
-                    let dst = if crate::icons::emoji() {
-                        Style::default().fg(DIM)
-                    } else {
-                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
-                    };
+                    let dst = if crate::icons::emoji() { muted() } else { th::bold() };
                     ss(f.buffer_mut(), x + (col_w.saturating_sub(d.width() as u16)) / 2, inner.y + 4, &d, dst);
                 }
             }
             let by = inner.y + inner.height - 1;
-            let a = button(f.buffer_mut(), inner.x, by, " They match (y) ", GREEN);
-            let b = button(f.buffer_mut(), a.x + a.width + 2, by, " They don't match (n) ", RED);
+            let a = button(f.buffer_mut(), inner.x, by, " They match  y ", th::pill_ok());
+            let b = button(f.buffer_mut(), a.x + a.width + 2, by, " They differ  n ", th::pill_bad());
             app.hits.push((a, Hit::PopupItem(0)));
             app.hits.push((b, Hit::PopupItem(1)));
         }
         Popup::IncomingCall { who, video } => {
             let r = centered(area, 64, 7);
             f.render_widget(Clear, r);
-            f.render_widget(popup_block(if *video { "☎ Incoming video call" } else { "☎ Incoming call" }), r);
+            f.render_widget(popup_block(if *video { "Incoming video call" } else { "Incoming call" }), r);
             app.hits.push((r, Hit::PopupArea));
             let t = format!("{who} is calling you{}.", if *video { " with video" } else { "" });
             f.render_widget(
-                Paragraph::new(clean(&t)).style(Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+                Paragraph::new(clean(&t)).style(th::bold()),
                 Rect { x: r.x + 2, y: r.y + 2, width: r.width - 4, height: 1 },
             );
             let by = r.y + r.height - 2;
-            let a = button(f.buffer_mut(), r.x + 2, by, " Answer (a) ", GREEN);
-            let v = button(f.buffer_mut(), a.x + a.width + 2, by, " With video (v) ", ACCENT);
-            let d = button(f.buffer_mut(), v.x + v.width + 2, by, " Decline (d) ", RED);
+            let a = button(f.buffer_mut(), r.x + 2, by, " Answer  a ", th::pill_ok());
+            let v = button(f.buffer_mut(), a.x + a.width + 2, by, " With video  v ", th::pill_info());
+            let d = button(f.buffer_mut(), v.x + v.width + 2, by, " Decline  d ", th::pill_bad());
             app.hits.push((a, Hit::PopupItem(0)));
             app.hits.push((v, Hit::PopupItem(1)));
             app.hits.push((d, Hit::PopupItem(2)));
@@ -1909,23 +2012,8 @@ fn draw_popup(f: &mut Frame, app: &mut App, area: Rect) {
             f.render_widget(Clear, r);
             app.hits.push((r, Hit::PopupArea));
             let mut lines: Vec<Line> = text.lines().map(|l| Line::from(format!(" {}", clean(l)))).collect();
-            lines.push(Line::from(Span::styled(" Esc to hide", dim())));
-            f.render_widget(Paragraph::new(lines).block(popup_block("🔐 Verification")), r);
+            lines.push(Line::from(Span::styled(" ESC hides this", muted())));
+            f.render_widget(Paragraph::new(lines).block(popup_block("Verification")), r);
         }
     }
-}
-
-#[allow(dead_code)]
-fn media_kind_icon(k: MediaKind) -> &'static str {
-    match k {
-        MediaKind::Image => "📷",
-        MediaKind::Video => "🎬",
-        MediaKind::Audio => "🔊",
-        MediaKind::File => "📎",
-    }
-}
-
-#[allow(dead_code)]
-fn unused(ev: &EventTimelineItem) -> bool {
-    item_media(ev).is_some()
 }

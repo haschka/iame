@@ -70,6 +70,8 @@ pub enum AppEvent {
     CallMedia(String, crate::media::MediaEvent),
     CallReady(String, Option<OwnedUserId>, crate::media::IceServers),
     LoggedOut,
+    /// Contents of the primary selection, read for a middle-click paste.
+    PastePrimary(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -498,12 +500,12 @@ async fn member_name(room: &Room, uid: &UserId) -> String {
 
 fn describe_msgtype(m: &MessageType) -> String {
     match m {
-        MessageType::Image(i) => format!("📷 {}", i.filename()),
-        MessageType::Video(v) => format!("🎬 {}", v.filename()),
-        MessageType::Audio(a) => format!("🔊 {}", a.filename()),
-        MessageType::File(f) => format!("📎 {}", f.filename()),
+        MessageType::Image(i) => format!("Image: {}", i.filename()),
+        MessageType::Video(v) => format!("Video: {}", v.filename()),
+        MessageType::Audio(a) => format!("Audio: {}", a.filename()),
+        MessageType::File(f) => format!("File: {}", f.filename()),
         MessageType::Emote(e) => format!("* {}", e.body),
-        MessageType::Location(_) => "📍 location".into(),
+        MessageType::Location(_) => "Location".into(),
         other => other.body().to_string(),
     }
 }
@@ -524,7 +526,7 @@ async fn room_preview(room: &Room, me: Option<&UserId>) -> (String, u64) {
                         }
                         None => format!("{who}: (deleted)"),
                     },
-                    AnySyncMessageLikeEvent::RoomEncrypted(_) => format!("{who}: 🔒 encrypted"),
+                    AnySyncMessageLikeEvent::RoomEncrypted(_) => format!("{who}: encrypted message"),
                     AnySyncMessageLikeEvent::Sticker(_) => format!("{who}: sticker"),
                     _ => String::new(),
                 }

@@ -5,7 +5,7 @@ two panes, Emacs key bindings, full mouse support, end-to-end encryption,
 profile pictures and inline images (sixel or Unicode half blocks), and 1:1
 voice/video calls.
 
-![iame in xterm with sixel graphics: room list with avatars and unread badges, a conversation with an inline photo, reactions, a reply and a typing indicator](doc/screenshot.png)
+![iame in xterm with sixel graphics: room list with avatars, sections and unread counts, a conversation with an inline photo, reactions and a reply, the composer and the key hint line](doc/screenshot.png)
 
 <sub>iame in xterm (sixel graphics, DejaVu Sans Mono), with fictional demo data.</sub>
 
@@ -29,8 +29,9 @@ voice/video calls.
   `M-x` with completion, `C-x b` fuzzy room switcher, `C-s`/`C-r`
   incremental search through the messages, input history.
 * **Mouse** — click rooms and messages, scroll, click images to open them,
-  right-click context menus, middle-click yank. `F2` releases the mouse for
-  text selection.
+  right-click context menus. Drag to select text into the X11 / Wayland
+  primary selection, middle-click to paste it, as in any other X program.
+  `F2` hands the mouse back to the terminal.
 * **Calls** — 1:1 voice and video calls with GStreamer, interoperable with
   Element Web / Desktop; an OpenGL window shows the other person with your
   own camera as picture-in-picture.
@@ -171,6 +172,7 @@ start (`iame --print-config` prints them, see also
 image_viewer   = "feh --scale-down --auto-zoom"
 image_protocol = "auto"      # auto, sixel, kitty, iterm2, halfblocks
 icons          = "text"      # "emoji" if your font has colour emoji
+colors         = "auto"      # truecolor, 256, or terminal (16 ANSI colours)
 avatars        = true
 room_list_width = 34
 mouse          = true
@@ -196,9 +198,16 @@ XTerm*decTerminalID:     vt340
 XTerm*numColorRegisters: 256
 ```
 
-Without sixel, images are drawn with half blocks automatically. To select
-text with the mouse hold **Shift** or press **F2**. `y` / `M-w` copy message
-text to the clipboard (OSC 52, `xclip`, `wl-copy`).
+Without sixel, images are drawn with half blocks automatically. Dragging
+with the mouse selects text into the primary selection and a middle click
+pastes it (needs `xclip` or `xsel` on X11, `wl-clipboard` on Wayland);
+holding **Shift** or pressing **F2** lets xterm select instead. `y` / `M-w`
+copy message text to the clipboard (OSC 52, `xclip`, `wl-copy`); the Emacs
+kill ring (`C-w`, `M-w`, `C-k`, `C-y`, `M-y`) works as usual in the composer.
+
+iame uses 24-bit colour when `$COLORTERM` is `truecolor`; xterm does not set
+it, so either export `COLORTERM=truecolor` or set `colors = "truecolor"`.
+Otherwise the nearest colours of the 256 colour palette are used.
 
 ## Files
 
