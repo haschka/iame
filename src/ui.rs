@@ -13,7 +13,7 @@
 //! │  You: see you at …    ├─ Replying to Bob ──────────── Bob is typing… ───┤
 //! │                       │ › _                                             │
 //! ╰───────────────────────┴─────────────────────────────────────────────────╯
-//!  RET send   M-RET newline   ↑ messages   C-x b rooms   M-x commands   F1 help
+//!  Enter send   M-Enter newline   Up select message   Tab complete   M-x commands   F1 help
 //! ```
 
 use std::sync::Arc;
@@ -21,8 +21,8 @@ use std::sync::Arc;
 use chrono::{Datelike, Local, TimeZone};
 use matrix_sdk::ruma::events::room::{MediaSource, message::MessageType};
 use matrix_sdk_ui::timeline::{
-    EventSendState, EventTimelineItem, MembershipChange, MsgLikeKind, TimelineDetails, TimelineEventShieldState,
-    TimelineItem, TimelineItemContent, TimelineItemKind, VirtualTimelineItem,
+    EventSendState, EventTimelineItem, MembershipChange, MsgLikeKind, PollResult, TimelineDetails,
+    TimelineEventShieldState, TimelineItem, TimelineItemContent, TimelineItemKind, VirtualTimelineItem,
 };
 use ratatui::{
     Frame,
@@ -232,6 +232,145 @@ fn highlight(segs: Vec<(String, Style)>, query: Option<&str>) -> Vec<(String, St
     out
 }
 
+/// A voice message: its length and state, then its waveform, or while
+/// it plays a progress bar like qe's with the time played.
+fn voice_lines(
+    app: &App,
+    ev: &EventTimelineItem,
+    c: &matrix_sdk::ruma::events::room::message::AudioMessageEventContent,
+    w: usize,
+    selected: bool,
+) -> Vec<Vec<Span<'static>>> {
+    use crate::voice::fmt_duration;
+    let id = ev.event_id();
+    let playing = app.playing.as_ref().filter(|(p, _)| Some(p.as_ref()) == id).map(|(_, p)| p);
+    let loading = app.voice_loading.as_deref().is_some_and(|l| Some(l) == id);
+    let length = c
+        .audio
+        .as_ref()
+        .map(|a| a.duration)
+        .or_else(|| c.info.as_ref().and_then(|i| i.duration))
+        .or_else(|| playing.and_then(|p| p.duration()));
+    let mut head = vec![Span::styled("Voice message", th::bold())];
+    if let Some(d) = length {
+        head.push(Span::styled(format!("  {}", fmt_duration(d)), fg(th::subtle())));
+    }
+    match playing {
+        Some(p) if p.paused() => head.push(Span::styled("  paused", fg(th::warm()))),
+        Some(_) => head.push(Span::styled("  playing", fg(th::accent()))),
+        None if loading => head.push(Span::styled("  loading…", muted())),
+        None => {}
+    }
+    // room for the times, and for the keys when selected
+    let reserve = 16 + if selected { if playing.is_some() { 32 } else { 12 } } else { 0 };
+    let bar_w = w.saturating_sub(reserve).clamp(8, 40);
+    let mut row: Vec<Span<'static>> = Vec::new();
+    if let Some(p) = playing {
+        let pos = p.position().unwrap_or_default();
+        let total = p.duration().or(length).unwrap_or_default();
+        let frac = if total.is_zero() { 0.0 } else { pos.as_secs_f64() / total.as_secs_f64() };
+        row.extend(th::progress_bar(bar_w, frac, !p.paused()));
+        row.push(Span::styled(format!("  {} / {}", fmt_duration(pos), fmt_duration(total)), fg(th::subtle())));
+    } else {
+        // the waveform the sender's client measured, if it sent one
+        const LEVELS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+        let amps: Vec<f32> = c
+            .audio
+            .as_ref()
+            .map(|a| a.waveform.iter().map(|v| u64::from(v.get()) as f32 / 1024.0).collect())
+            .unwrap_or_default();
+        if amps.is_empty() {
+            row.extend(th::progress_bar(bar_w, 0.0, false));
+        } else {
+            let cells: String = (0..bar_w)
+                .map(|i| {
+                    let a = i * amps.len() / bar_w;
+                    let b = ((i + 1) * amps.len() / bar_w).max(a + 1).min(amps.len());
+                    let v = amps[a..b].iter().cloned().fold(0.0f32, f32::max);
+                    LEVELS[((v * 7.0).round() as usize).min(7)]
+                })
+                .collect();
+            row.push(Span::styled(cells, fg(th::accent2())));
+        }
+    }
+    if selected {
+        let (k, d) = match playing {
+            Some(p) if p.paused() => ("Enter", " resume"),
+            Some(_) => ("Enter", " pause"),
+            None => ("Enter", " play"),
+        };
+        row.push(Span::styled(format!("  {k}"), th::key()));
+        row.push(Span::styled(d, th::hint()));
+        if playing.is_some() {
+            row.push(Span::styled("  Left/Right", th::key()));
+            row.push(Span::styled(" 5 s", th::hint()));
+        }
+    }
+    vec![head, row]
+}
+
+/// `48.20849°N` for a latitude, `16.37208°E` for a longitude.
+fn fmt_coord(v: f64, pos: char, neg: char) -> String {
+    format!("{:.5}°{}", v.abs(), if v < 0.0 { neg } else { pos })
+}
+
+/// A poll: the question, each answer with a mark for your vote and, once
+/// the results may be shown, a bar and the number of votes; then a line
+/// on the state of the poll.
+fn poll_lines(r: &PollResult, me: &matrix_sdk::ruma::UserId, w: usize, selected: bool) -> Vec<Vec<Span<'static>>> {
+    use matrix_sdk::ruma::events::poll::start::PollKind;
+    let ended = r.end_time.is_some();
+    let count = |id: &str| r.votes.get(id).map(|v| v.len()).unwrap_or(0);
+    let voters: std::collections::HashSet<_> = r.votes.values().flatten().collect();
+    let total = voters.len();
+    let voted = r.votes.values().any(|v| v.iter().any(|u| u == me));
+    // undisclosed polls show their results when they end; disclosed ones
+    // also to whoever has voted
+    let show = ended || (r.kind == PollKind::Disclosed && voted);
+    let top = r.answers.iter().map(|a| count(&a.id)).max().unwrap_or(0);
+    let mut out = vec![vec![Span::styled("Poll  ", muted()), Span::styled(clean(&r.question), th::bold())]];
+    const BAR: usize = 14;
+    let text_w = if show { w.saturating_sub(BAR + 12).max(8) } else { w.saturating_sub(4).max(8) };
+    let col = r.answers.iter().map(|a| a.text.width()).max().unwrap_or(0).min(text_w);
+    for a in &r.answers {
+        let n = count(&a.id);
+        let mine = r.votes.get(&a.id).map(|v| v.iter().any(|u| u == me)).unwrap_or(false);
+        let won = ended && n > 0 && n == top;
+        let mut l =
+            vec![if mine { Span::styled("  ● ", fg(th::accent())) } else { Span::styled("  ○ ", fg(th::frame())) }];
+        let st = if won { fg(th::good()).add_modifier(Modifier::BOLD) } else { th::text() };
+        let text = trunc_w(&clean(&a.text), col);
+        let pad = col.saturating_sub(text.width());
+        l.push(Span::styled(text, st));
+        if show {
+            l.push(Span::raw(" ".repeat(pad + 2)));
+            l.extend(th::progress_bar(BAR, if total > 0 { n as f64 / total as f64 } else { 0.0 }, mine || won));
+            l.push(Span::styled(format!(" {n:>3}"), if mine || won { fg(th::accent()) } else { muted() }));
+        }
+        out.push(l);
+    }
+    let votes = format!("{total} {}", if total == 1 { "vote" } else { "votes" });
+    let mut foot: Vec<Span<'static>> = vec![Span::raw("  ")];
+    if ended {
+        foot.push(Span::styled(format!("Final results · {votes}"), muted()));
+    } else {
+        let state = if show {
+            votes
+        } else if r.kind == PollKind::Disclosed {
+            format!("{votes} · results after you vote")
+        } else {
+            format!("{votes} · results when the poll ends")
+        };
+        foot.push(Span::styled(state, muted()));
+        if selected {
+            foot.push(Span::styled("  Enter", th::key()));
+            foot.push(Span::styled(if voted { " change your vote" } else { " vote" }, th::hint()));
+        }
+    }
+    out.push(foot);
+    out
+}
+
 /// Split a message body into styled segments: code, quotes, bold, URLs
 /// and mentions of me.
 fn style_body(body: &str, base: Style, me_names: &[String]) -> Vec<(String, Style)> {
@@ -327,6 +466,8 @@ struct TBlock {
     imgs: Vec<ImgPlace>,
     media_rows: Option<(usize, usize)>,
     selectable: bool,
+    /// The message mentions me: marked with a bar in the attention colour.
+    mention: bool,
 }
 
 fn media_key(src: &MediaSource, thumb: bool) -> String {
@@ -489,7 +630,14 @@ fn avatar_tile(name: &str, color: ratatui::style::Color) -> [Vec<Span<'static>>;
 fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16, me_names: &[String]) -> TBlock {
     let it = items[i];
     let w = width as usize;
-    let mut b = TBlock { item: Some(i), lines: Vec::new(), imgs: Vec::new(), media_rows: None, selectable: false };
+    let mut b = TBlock {
+        item: Some(i),
+        lines: Vec::new(),
+        imgs: Vec::new(),
+        media_rows: None,
+        selectable: false,
+        mention: false,
+    };
     match it.kind() {
         TimelineItemKind::Virtual(v) => {
             b.item = None;
@@ -517,6 +665,7 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
         TimelineItemKind::Event(_) => {}
     }
     let ev = it.as_event().unwrap();
+    let selected = app.view().and_then(|v| v.selected.as_ref()) == Some(it.unique_id());
     let avatars = app.cfg.avatars;
     let indent: usize = if avatars { 6 } else { 2 };
     // state events
@@ -532,6 +681,14 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
         return b;
     }
     b.selectable = true;
+    b.mention = !ev.is_own()
+        && (ev.is_highlighted()
+            || ev
+                .content()
+                .as_message()
+                .and_then(|m| m.mentions())
+                .map(|m| m.room || m.user_ids.contains(&app.me))
+                .unwrap_or(false));
     let start = group_start(app, items, i);
     let text_w = w.saturating_sub(indent + 1).max(8);
     let name = clean(&sender_name(ev));
@@ -606,6 +763,11 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
                         text_w,
                     ));
                 }
+                MessageType::Audio(c) if c.voice.is_some() => {
+                    let start_row = body_lines.len();
+                    body_lines.extend(voice_lines(app, ev, c, text_w, selected));
+                    b.media_rows = Some((start_row, body_lines.len()));
+                }
                 mt @ (MessageType::Image(_) | MessageType::Video(_) | MessageType::Audio(_) | MessageType::File(_)) => {
                     is_media = true;
                     let (kind, fname, size) = match mt {
@@ -646,10 +808,30 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
                     b.media_rows = Some((media_start, media_start + 1));
                 }
                 MessageType::Location(l) => {
+                    // the description (or what the sender wrote), then where
+                    let what = l
+                        .location
+                        .as_ref()
+                        .and_then(|c| c.description.clone())
+                        .filter(|d| !d.trim().is_empty())
+                        .unwrap_or_else(|| l.body.clone());
                     body_lines.push(vec![
-                        Span::styled("location  ", muted()),
-                        Span::styled(l.geo_uri.clone(), fg(th::accent())),
+                        Span::styled("Location  ", muted()),
+                        Span::styled(trunc_w(&clean(&what), text_w.saturating_sub(10)), th::bold()),
                     ]);
+                    let mut at = match crate::app::parse_geo_uri(&l.geo_uri) {
+                        Some((lat, lon)) => vec![Span::styled(
+                            format!("{}  {}", fmt_coord(lat, 'N', 'S'), fmt_coord(lon, 'E', 'W')),
+                            fg(th::accent()).add_modifier(Modifier::UNDERLINED),
+                        )],
+                        None => vec![Span::styled(l.geo_uri.clone(), muted())],
+                    };
+                    if selected {
+                        at.push(Span::styled("  Enter", th::key()));
+                        at.push(Span::styled(" open the map", th::hint()));
+                    }
+                    b.media_rows = Some((body_lines.len(), body_lines.len() + 1));
+                    body_lines.push(at);
                 }
                 MessageType::VerificationRequest(_) => {
                     body_lines.push(vec![Span::styled("requested verification", muted())]);
@@ -667,16 +849,14 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
                 .push(vec![Span::styled("sticker  ", muted()), Span::styled(s.content().body.clone(), th::text())]);
         }
         MsgLikeKind::Poll(p) => {
-            let r = p.results();
-            body_lines.push(vec![Span::styled("poll  ", muted()), Span::styled(r.question.clone(), th::bold())]);
-            for a in r.answers {
-                let votes = r.votes.get(&a.id).map(|v| v.len()).unwrap_or(0);
-                body_lines.push(vec![
-                    Span::styled("  ○ ", fg(th::frame())),
-                    Span::styled(a.text.clone(), th::text()),
-                    Span::styled(format!("  {votes}"), fg(th::accent())),
-                ]);
-            }
+            // in the pinned view, the results from the room's timeline
+            let r = ev
+                .event_id()
+                .filter(|_| app.pinned_view)
+                .and_then(|id| app.poll_results(&id.to_owned()))
+                .map(|(r, _)| r)
+                .unwrap_or_else(|| p.results());
+            body_lines.extend(poll_lines(&r, &app.me, text_w, selected));
         }
         MsgLikeKind::Redacted => {
             body_lines.push(vec![Span::styled("message deleted", muted().add_modifier(Modifier::ITALIC))]);
@@ -754,12 +934,31 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
         }
         body_lines.push(l);
     }
-    if let Some(ts) = &ml.thread_summary {
+    // the summary of a thread root, except inside that thread, where the
+    // replies are right below it
+    if let Some(ts) = ml.thread_summary.as_ref().filter(|_| app.thread.is_none()) {
         let n = ts.num_replies;
-        body_lines.push(vec![Span::styled(
+        let mut l = vec![Span::styled(
             format!("{n} {} in thread", if n == 1 { "reply" } else { "replies" }),
-            fg(th::accent2()),
-        )]);
+            fg(th::accent2()).add_modifier(Modifier::BOLD),
+        )];
+        // the latest reply, so the thread can be followed from the room
+        if let TimelineDetails::Ready(latest) = &ts.latest_event {
+            let who = match &latest.sender_profile {
+                TimelineDetails::Ready(p) => p.display_name.clone().unwrap_or_else(|| latest.sender.localpart().into()),
+                _ => latest.sender.localpart().to_string(),
+            };
+            let text = latest.content.as_message().map(|m| m.body().replace('\n', " ")).unwrap_or_else(|| "…".into());
+            let room = w.saturating_sub(indent + 24 + who.width());
+            l.push(Span::styled("  ·  ", muted()));
+            l.push(Span::styled(who, fg(th::subtle())));
+            l.push(Span::styled(format!(": {}", trunc_w(&text, room.max(8))), muted()));
+        }
+        if selected {
+            l.push(Span::styled("  T", th::key()));
+            l.push(Span::styled(" open", th::hint()));
+        }
+        body_lines.push(l);
     }
 
     // header
@@ -769,6 +968,15 @@ fn build_block(app: &mut App, items: &[&Arc<TimelineItem>], i: usize, width: u16
         let max_name = w.saturating_sub(indent + 12).max(6);
         h.push(Span::styled(trunc_w(&name, max_name), fg(ncolor).add_modifier(Modifier::BOLD)));
         h.push(Span::styled(format!("  {}", fmt_time(ts, &app.cfg.time_format)), muted()));
+        let pinned = ev.event_id().is_some_and(|id| {
+            app.current
+                .as_ref()
+                .and_then(|r| app.all_rooms.iter().find(|e| &e.id == r))
+                .is_some_and(|e| e.pinned.iter().any(|p| p == id))
+        });
+        if pinned && !app.pinned_view {
+            h.push(Span::styled("  pinned", fg(th::accent2())));
+        }
         match ev.get_shield(false) {
             TimelineEventShieldState::Red { .. } => h.push(Span::styled("  unverified", fg(th::warm()))),
             TimelineEventShieldState::Grey { .. } => h.push(Span::styled("  unverified", muted())),
@@ -1033,10 +1241,27 @@ fn draw_rooms(f: &mut Frame, app: &mut App, area: Rect) {
             .filter(|r| r.id.as_str() != app.current.as_ref().map(|c| c.as_str()).unwrap_or(""))
             .map(|r| r.unread)
             .sum();
-        let mut t = vec![Span::styled("Rooms", th::title(focused))];
+        // the title names the space shown, and is the button to change it
+        let title = if app.space.is_some() { app.space_name() } else { "Rooms".into() };
+        let mut t =
+            vec![Span::styled(trunc_w(&title, (area.width as usize).saturating_sub(12).max(6)), th::title(focused))];
         if unread > 0 {
             t.push(Span::styled(format!("  {unread}"), fg(th::accent())));
             t.push(Span::styled(" unread", muted()));
+        }
+        // unread messages in rooms outside the space shown
+        if app.space.is_some() {
+            let elsewhere: u64 =
+                app.all_rooms.iter().filter(|r| !app.rooms.iter().any(|v| v.id == r.id)).map(|r| r.unread).sum();
+            let used: usize = t.iter().map(|s| s.content.width()).sum();
+            if elsewhere > 0 && used + 12 < area.width as usize {
+                t.push(Span::styled(format!("  +{elsewhere}"), fg(th::warm())));
+                t.push(Span::styled(" elsewhere", muted()));
+            }
+        }
+        if !app.spaces.is_empty() {
+            let tw: u16 = t.iter().map(|s| s.content.width() as u16).sum::<u16>() + 2;
+            app.hits.push((Rect { x: area.x, y: area.y - 1, width: tw.min(area.width), height: 1 }, Hit::Spaces));
         }
         border_title(f.buffer_mut(), area.x - 1, area.y - 1, area.width + 1, t);
     }
@@ -1245,7 +1470,7 @@ fn draw_call_bar(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus != Focus::Rooms;
     let border_y = area.y - 1;
-    let entry = app.current.as_ref().and_then(|rid| app.rooms.iter().find(|r| &r.id == rid).cloned());
+    let entry = app.current.as_ref().and_then(|rid| app.all_rooms.iter().find(|r| &r.id == rid).cloned());
     // title in the top border
     {
         let name = entry
@@ -1254,7 +1479,23 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
             .or_else(|| app.current.as_ref().map(|r| r.to_string()))
             .unwrap_or_else(|| "iame".into());
         let mut t = vec![Span::styled(trunc_w(&name, (area.width as usize / 2).max(8)), th::title(focused))];
-        if let Some(e) = &entry {
+        let mut pinned_hit: Option<(u16, u16)> = None;
+        if app.pinned_view {
+            t = vec![
+                Span::styled("Pinned messages", th::title(focused)),
+                Span::styled(format!("  in {}", trunc_w(&name, (area.width as usize / 2).max(8))), muted()),
+                Span::styled("  Esc", th::key()),
+                Span::styled(" back to the room", th::hint()),
+            ];
+        } else if app.thread.is_some() {
+            // in a thread: say so, and how to get back
+            t = vec![
+                Span::styled("Thread", th::title(focused)),
+                Span::styled(format!("  in {}", trunc_w(&name, (area.width as usize / 2).max(8))), muted()),
+                Span::styled("  Esc", th::key()),
+                Span::styled(" back to the room", th::hint()),
+            ];
+        } else if let Some(e) = &entry {
             let mut meta: Vec<String> = Vec::new();
             if e.encrypted {
                 meta.push("encrypted".into());
@@ -1265,6 +1506,14 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
             if !meta.is_empty() {
                 t.push(Span::styled(format!("  {}", meta.join(" · ")), muted()));
             }
+            // the pinned messages, a button to show them
+            if !e.pinned.is_empty() {
+                let x: u16 = t.iter().map(|s| s.content.width() as u16).sum::<u16>() + 2;
+                let label = format!("{} pinned", e.pinned.len());
+                pinned_hit = Some((x + 2, label.width() as u16));
+                t.push(Span::styled("  ", muted()));
+                t.push(Span::styled(label, fg(th::accent2())));
+            }
             if !e.topic.is_empty() {
                 let used: usize = t.iter().map(|s| s.content.width()).sum();
                 let room = (area.width as usize).saturating_sub(used + 8);
@@ -1272,6 +1521,24 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
                     t.push(Span::styled("  ─ ", fg(th::frame())));
                     t.push(Span::styled(trunc_w(&e.topic.replace('\n', " "), room), muted()));
                 }
+            }
+        }
+        // the title is a button: the member list, or back from a thread
+        if app.current.is_some() {
+            let tw: u16 = t.iter().map(|s| s.content.width() as u16).sum::<u16>() + 2;
+            let hit = if app.pinned_view {
+                Hit::PinnedBack
+            } else if app.thread.is_some() {
+                Hit::ThreadBack
+            } else {
+                Hit::Members
+            };
+            app.hits.push((Rect { x: area.x, y: border_y, width: tw.min(area.width), height: 1 }, hit));
+            // pushed last, so it wins over the title around it
+            if let Some((x, w)) = pinned_hit
+                && x + w < area.width
+            {
+                app.hits.push((Rect { x: area.x + x, y: border_y, width: w, height: 1 }, Hit::Pinned));
             }
         }
         border_title(f.buffer_mut(), area.x - 1, border_y, area.width + 1, t);
@@ -1302,7 +1569,8 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
     let rule_y = comp_area.y - 1;
     let tl_area = Rect { x: body.x, y: body.y, width: body.width, height: body.height.saturating_sub(comp_h + 1) };
 
-    draw_timeline(f, app, tl_area, &rid);
+    let Some(key) = app.current_key() else { return };
+    draw_timeline(f, app, tl_area, &key);
 
     // the rule between timeline and composer, joined to the frame
     {
@@ -1312,27 +1580,37 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
         buf[(body.x - 1, rule_y)].set_symbol("├").set_style(st);
         buf[(body.x + body.width, rule_y)].set_symbol("┤").set_style(st);
         let mut left: Vec<Span<'static>> = Vec::new();
-        match &app.mode {
-            crate::app::ComposeMode::Reply { who, snippet, .. } => {
-                left.push(Span::styled("Replying to ", fg(th::accent2())));
-                left.push(Span::styled(who.clone(), fg(th::accent2()).add_modifier(Modifier::BOLD)));
-                left.push(Span::styled(
-                    format!("  {}", trunc_w(snippet, (body.width as usize).saturating_sub(who.width() + 50))),
-                    muted(),
-                ));
-                left.push(Span::styled("  C-g", th::key()));
-                left.push(Span::styled(" cancel", th::hint()));
+        if let Some(r) = &app.recorder {
+            left.push(Span::styled("● Recording", fg(th::bad()).add_modifier(Modifier::BOLD)));
+            left.push(Span::styled(format!("  {}  ", crate::voice::fmt_duration(r.elapsed())), fg(th::subtle())));
+            left.extend(th::progress_bar(12, app.rec_level as f64, true));
+            left.push(Span::styled("  Enter", th::key()));
+            left.push(Span::styled(" send", th::hint()));
+            left.push(Span::styled("  Esc", th::key()));
+            left.push(Span::styled(" discard", th::hint()));
+        } else {
+            match &app.mode {
+                crate::app::ComposeMode::Reply { who, snippet, .. } => {
+                    left.push(Span::styled("Replying to ", fg(th::accent2())));
+                    left.push(Span::styled(who.clone(), fg(th::accent2()).add_modifier(Modifier::BOLD)));
+                    left.push(Span::styled(
+                        format!("  {}", trunc_w(snippet, (body.width as usize).saturating_sub(who.width() + 50))),
+                        muted(),
+                    ));
+                    left.push(Span::styled("  C-g", th::key()));
+                    left.push(Span::styled(" cancel", th::hint()));
+                }
+                crate::app::ComposeMode::Edit { snippet, .. } => {
+                    left.push(Span::styled("Editing", fg(th::warm()).add_modifier(Modifier::BOLD)));
+                    left.push(Span::styled(
+                        format!("  {}", trunc_w(snippet, (body.width as usize).saturating_sub(40))),
+                        muted(),
+                    ));
+                    left.push(Span::styled("  C-g", th::key()));
+                    left.push(Span::styled(" cancel", th::hint()));
+                }
+                _ => {}
             }
-            crate::app::ComposeMode::Edit { snippet, .. } => {
-                left.push(Span::styled("Editing", fg(th::warm()).add_modifier(Modifier::BOLD)));
-                left.push(Span::styled(
-                    format!("  {}", trunc_w(snippet, (body.width as usize).saturating_sub(40))),
-                    muted(),
-                ));
-                left.push(Span::styled("  C-g", th::key()));
-                left.push(Span::styled(" cancel", th::hint()));
-            }
-            _ => {}
         }
         let lw: usize = left.iter().map(|s| s.content.width()).sum();
         if !left.is_empty() {
@@ -1379,7 +1657,16 @@ fn draw_right(f: &mut Frame, app: &mut App, area: Rect) {
     let scroll = ccur.1.saturating_sub(comp_h as usize - 1);
     if app.composer.is_empty() {
         let name = entry.as_ref().map(|e| e.name.clone()).unwrap_or_default();
-        ss(buf, comp_area.x + 3, comp_area.y, trunc_w(&format!("Message {name}"), comp_w), muted());
+        let placeholder = if app.recorder.is_some() {
+            "Recording a voice message…".to_string()
+        } else if app.pinned_view {
+            "Esc returns to the room to write".to_string()
+        } else if app.thread.is_some() {
+            "Reply in thread".to_string()
+        } else {
+            format!("Message {name}")
+        };
+        ss(buf, comp_area.x + 3, comp_area.y, trunc_w(&placeholder, comp_w), muted());
     } else {
         let region = app.composer.region();
         for (i, (text, (s, _e))) in clines.iter().enumerate().skip(scroll).take(comp_h as usize) {
@@ -1423,7 +1710,7 @@ fn key_lines(pairs: &[(&str, &str)], key_w: usize, indent: usize) -> Vec<Line<'s
 fn draw_welcome(f: &mut Frame, area: Rect) {
     let pairs = [
         ("C-x b", "switch room"),
-        ("M-↑ M-↓", "previous / next room"),
+        ("M-Up / M-Down", "previous / next room"),
         ("C-x o", "cycle focus"),
         ("M-x", "run a command"),
         ("F1", "all key bindings"),
@@ -1442,7 +1729,7 @@ fn draw_welcome(f: &mut Frame, area: Rect) {
         Line::from(Span::styled("Pick a room on the left to start.", muted())),
         Line::from(""),
     ];
-    lines.extend(key_lines(&pairs, 10, 0));
+    lines.extend(key_lines(&pairs, 15, 0));
     f.render_widget(Paragraph::new(lines), r);
 }
 
@@ -1465,13 +1752,14 @@ fn draw_invite(f: &mut Frame, app: &mut App, area: Rect, e: &crate::matrix::Room
     app.hits.push((d, Hit::InviteDecline));
 }
 
-fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect, rid: &matrix_sdk::ruma::OwnedRoomId) {
+fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect, rid: &crate::matrix::ViewKey) {
     app.hits.push((area, Hit::TimelineArea));
     if area.height == 0 {
         return;
     }
     let Some(view) = app.views.get(rid) else {
-        f.render_widget(Paragraph::new("  opening room…").style(muted()), area);
+        let what = if rid.thread.is_some() { "  opening thread…" } else { "  opening room…" };
+        f.render_widget(Paragraph::new(what).style(muted()), area);
         return;
     };
     let items: Vec<Arc<TimelineItem>> = view.items.iter().cloned().collect();
@@ -1515,6 +1803,7 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect, rid: &matrix_sdk::rum
             imgs: vec![],
             media_rows: None,
             selectable: false,
+            mention: false,
         });
         total += 1;
     }
@@ -1578,6 +1867,10 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect, rid: &matrix_sdk::rum
             for y in rect.y..rect.y + rect.height {
                 f.buffer_mut()[(area.x, y)].set_symbol("▌").set_fg(th::accent());
             }
+        } else if b.mention {
+            for y in rect.y..rect.y + rect.height {
+                f.buffer_mut()[(area.x, y)].set_symbol("▎").set_fg(th::warm());
+            }
         }
         if let (Some(i), Some((ms, me))) = (b.item, b.media_rows) {
             let rows: Vec<u16> = visible_rows.iter().filter(|(r, _)| *r >= ms && *r < me).map(|x| x.1).collect();
@@ -1615,6 +1908,20 @@ fn draw_timeline(f: &mut Frame, app: &mut App, area: Rect, rid: &matrix_sdk::rum
 }
 
 /// A hint line: `key desc   key desc …` with keys in the accent colour.
+/// The hint line for `pairs` that fits in `width` columns: hints are
+/// dropped whole, from the second last backwards, so that the last one
+/// (usually `F1 help`) stays and no hint is cut in half.
+fn hint_line_fit(pairs: &[(&str, &str)], width: u16) -> Line<'static> {
+    let mut v: Vec<(&str, &str)> = pairs.to_vec();
+    loop {
+        let l = hint_line(&v);
+        if l.width() <= width as usize || v.len() <= 1 {
+            return l;
+        }
+        v.remove(v.len() - 2);
+    }
+}
+
 fn hint_line(pairs: &[(&str, &str)]) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
     for (i, (k, d)) in pairs.iter().enumerate() {
@@ -1638,12 +1945,15 @@ fn draw_echo(f: &mut Frame, app: &mut App, area: Rect) {
             ),
             Span::styled(is.query().to_string(), th::text()),
         ];
-        if is.loading {
+        if is.thread_hit.is_some() && !is.failing {
+            spans.push(Span::styled("   in its thread  ", fg(th::accent2())));
+            spans.extend(hint_line(&[("Enter", "open the thread")]).spans);
+        } else if is.loading {
             spans.push(Span::styled("   searching older messages…", muted()));
         } else if is.at_beginning {
             spans.push(Span::styled("   beginning of history", muted()));
         } else if is.query().is_empty() {
-            let h = hint_line(&[("C-r", "older"), ("C-s", "newer"), ("RET", "select"), ("C-g", "cancel")]);
+            let h = hint_line(&[("C-r", "older"), ("C-s", "newer"), ("Enter", "select"), ("C-g", "cancel")]);
             spans.push(Span::raw("  "));
             spans.extend(h.spans);
         }
@@ -1709,30 +2019,53 @@ fn draw_echo(f: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
     let pairs: &[(&str, &str)] = match app.focus {
-        Focus::Composer => &[
-            ("RET", "send"),
-            ("M-RET", "newline"),
-            ("↑", "messages"),
-            ("TAB", "complete"),
-            ("C-x b", "rooms"),
-            ("M-x", "commands"),
+        Focus::Composer if app.thread.is_some() => &[
+            ("Enter", "send"),
+            ("M-Enter", "newline"),
+            ("Up", "select message"),
+            ("Tab", "complete"),
+            ("Esc", "back to room"),
             ("F1", "help"),
         ],
+        Focus::Composer => &[
+            ("Enter", "send"),
+            ("M-Enter", "newline"),
+            ("Up", "select message"),
+            ("Tab", "complete"),
+            ("M-x", "commands"),
+            ("C-x b", "rooms"),
+            ("F1", "help"),
+        ],
+        Focus::Timeline if app.pinned_view => {
+            &[("Up/Down", "select"), ("Enter", "show in the room"), ("P", "unpin"), ("Esc", "back to the room")]
+        }
         Focus::Timeline => &[
-            ("↑↓", "select"),
+            ("Up/Down", "select"),
             ("r", "reply"),
+            ("T", "thread"),
+            ("P", "pin"),
             ("e", "edit"),
             ("t", "react"),
-            ("RET", "open"),
+            ("Enter", "open"),
             ("s", "save"),
             ("y", "copy"),
             ("d", "delete"),
             ("i", "details"),
-            ("ESC", "back"),
+            ("Esc", "back"),
         ],
-        Focus::Rooms => &[("↑↓", "move"), ("RET", "open"), ("s", "search"), ("TAB", "next pane"), ("F1", "help")],
+        Focus::Rooms if !app.spaces.is_empty() => &[
+            ("Up/Down", "move"),
+            ("Enter", "open"),
+            ("[ ]", "space"),
+            ("C-x s", "spaces"),
+            ("s", "search"),
+            ("F1", "help"),
+        ],
+        Focus::Rooms => {
+            &[("Up/Down", "move"), ("Enter", "open"), ("s", "search"), ("Tab", "next pane"), ("F1", "help")]
+        }
     };
-    sl(buf, area.x, area.y, &hint_line(pairs), area.width);
+    sl(buf, area.x, area.y, &hint_line_fit(pairs, area.width), area.width);
 }
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
@@ -1746,7 +2079,11 @@ fn popup_block(title: &str) -> WBlock<'static> {
     if title.is_empty() {
         b
     } else {
-        b.title(Span::styled(format!(" {} ", clean(title)), fg(th::accent()).add_modifier(Modifier::BOLD)))
+        // set into the edge like the pane titles of the main frame: `╭─ Title ─`
+        b.title(Line::from(vec![
+            Span::styled("─ ", fg(th::accent())),
+            Span::styled(format!("{} ", clean(title)), fg(th::accent()).add_modifier(Modifier::BOLD)),
+        ]))
     }
 }
 
@@ -1755,51 +2092,152 @@ fn button(buf: &mut Buffer, x: u16, y: u16, label: &str, st: Style) -> Rect {
     Rect { x, y, width: label.width() as u16, height: 1 }
 }
 
-pub const HELP: &str = r#"GLOBAL
-  C-x b             switch room (fuzzy search)      M-x      run a command
-  M-↑ / M-↓         previous / next room            M-1..9   jump to room N
-  C-x o / Tab       cycle focus: rooms → timeline → composer
-  PgUp / M-v        scroll timeline up               PgDn / C-v  scroll down
-  C-l               jump to latest, redraw          F2       toggle mouse capture
-  C-x k             leave room                       C-x C-c / C-q  quit
-  C-g / Esc         cancel                           F1       this help
+/// The key bindings shown by F1, by section: (keys, what they do).
+/// `{QUICK}` is replaced by the quick reactions.
+pub const HELP: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Global",
+        &[
+            ("C-x b", "switch room (fuzzy search)"),
+            ("C-x s", "spaces: list the rooms of one, browse and join"),
+            ("[ / ]", "previous / next space (in the room list)"),
+            ("M-Up / M-Down", "previous / next room"),
+            ("M-1 … M-9", "jump to room 1 … 9"),
+            ("C-x o, Tab", "cycle focus: rooms, timeline, composer"),
+            ("M-x", "run a command (see Commands below)"),
+            ("PgUp / PgDn", "scroll the timeline up / down"),
+            ("M-v / C-v", "scroll the timeline up / down"),
+            ("C-l", "jump to the newest message, redraw"),
+            ("C-x k", "leave the room"),
+            ("C-g, Esc", "cancel"),
+            ("F1", "this help"),
+            ("F2", "toggle mouse capture"),
+            ("C-x C-c, C-q", "quit"),
+        ],
+    ),
+    (
+        "Composer",
+        &[
+            ("Enter", "send"),
+            ("M-Enter, C-j", "new line"),
+            ("C-c C-a", "record a voice message (Enter sends, Esc discards)"),
+            ("Tab", "complete names (a mention) and /commands"),
+            ("Up", "select messages (empty composer)"),
+            ("M-< / M->", "oldest / newest message (empty composer)"),
+            ("M-p / M-n", "previous / next history entry"),
+            ("Esc", "cancel reply or edit; leave a thread"),
+        ],
+    ),
+    (
+        "Editing",
+        &[
+            ("C-a / C-e", "start / end of line"),
+            ("C-f / C-b", "forward / back one character"),
+            ("M-f / M-b", "forward / back one word"),
+            ("C-d / M-d", "delete character / word"),
+            ("C-k / C-u", "kill to end / start of line"),
+            ("C-w", "kill region (or the previous word)"),
+            ("M-w", "copy region"),
+            ("C-y / M-y", "yank / yank earlier kill"),
+            ("C-Space", "set mark"),
+            ("C-t", "transpose characters"),
+            ("M-u / M-l / M-c", "upcase / downcase / capitalize word"),
+            ("C-/, C-_", "undo"),
+        ],
+    ),
+    (
+        "Messages  (single keys in the timeline, C-c keys anywhere)",
+        &[
+            ("Up / Down", "select older / newer message"),
+            ("r, C-c C-r", "reply"),
+            ("T", "open the message's thread, or start one"),
+            ("P", "pin or unpin; M-x pinned lists the pinned"),
+            ("e, C-c C-e", "edit (the selected or your last message)"),
+            ("t, C-c C-t", "react…"),
+            ("1 … 8", "quick reaction  {QUICK}"),
+            ("Enter, C-c C-o", "open: attachment, map, thread; vote; play a voice message"),
+            ("Left / Right", "back / ahead 5 s in the voice message playing"),
+            ("s, C-c C-s", "save attachment"),
+            ("y, M-w", "copy text"),
+            ("d, C-c C-d", "delete"),
+            ("i", "details"),
+            ("C-c C-u", "upload a file"),
+            ("C-c C-k", "cancel reply or edit"),
+            ("C-c C-v", "verify this session"),
+            ("C-c C-m", "mark the room as read"),
+            ("C-c C-l", "members of the room; invite people by name"),
+            ("Esc", "back to the composer"),
+        ],
+    ),
+    (
+        "Calls  (direct chats; video opens its own window)",
+        &[
+            ("C-c C-p", "voice call"),
+            ("C-c C-w", "video call"),
+            ("C-c C-h", "hang up"),
+            ("C-c C-z", "mute / unmute"),
+            ("a / v / d", "incoming: answer / answer with video / decline"),
+        ],
+    ),
+    (
+        "Search  (this room and its threads; loads older history as needed)",
+        &[
+            ("C-r / C-s", "search backward (older) / forward (newer)"),
+            ("C-r, C-s", "again: next match"),
+            ("C-r C-r", "repeat the last search"),
+            ("Enter", "stop at the match; open its thread if it is in one"),
+            ("C-g", "cancel"),
+        ],
+    ),
+    (
+        "Mouse",
+        &[
+            ("Click", "open a room, select a message"),
+            ("Double-click", "open a message's attachment, or click an image"),
+            ("Right-click", "context menu of a message or room"),
+            ("Click the title", "members of the room; in a thread, back to it"),
+            ("Wheel", "scroll"),
+            ("Drag", "select text into the primary selection"),
+            ("Middle-click", "paste the primary selection"),
+            ("Drag divider", "resize the room list"),
+        ],
+    ),
+];
 
-COMPOSER (Emacs editing)
-  Enter send · M-Enter / C-j newline · Tab completes names and /commands
-  C-a C-e  line start/end        C-f C-b M-f M-b  move char/word
-  C-d M-d  delete char/word      C-k  kill line   C-u  kill to line start
-  C-w      kill region / word    M-w  copy region C-y  yank   M-y  yank-pop
-  C-SPC    set mark              C-t  transpose   M-u M-l M-c  case word
-  C-/ C-_  undo                  M-p M-n  history  ↑ (empty) select messages
-  M-< / M->  (empty composer) oldest / newest message
+/// Width of the key column of the help screen.
+const HELP_KEY_W: usize = 16;
 
-MESSAGE ACTIONS (C-c prefix works anywhere; single keys in the timeline)
-  C-c C-r  r   reply             C-c C-e  e   edit (your last message)
-  C-c C-t  t   react…            1-8          quick reactions (listed below)
-  C-c C-o  ⏎   open attachment   C-c C-s  s   save attachment
-  C-c C-d  d   delete            y / M-w      copy text      i  details
-  C-c C-u      upload a file     C-c C-k      cancel reply/edit
-  C-c C-v      verify session    C-c C-m      mark room read
-  quick reactions 1-8:  {QUICK}
-
-CALLS (1:1 direct chats; video opens an OpenGL window)
-  C-c C-p  voice call      C-c C-w  video call     C-c C-h  hang up
-  C-c C-z  mute/unmute     incoming: a answer · v answer with video · d decline
-
-SEARCH (messages in the current room; loads older history as needed)
-  C-r      search backward (older)     C-s      search forward (newer)
-  C-r/C-s again  next match            C-r C-r  repeat the last search
-  Enter    stop at the match (then r reply, Enter open, …)   C-g  cancel
-
-MOUSE
-  click room → open · click message → select · double-click / click image → open
-  right-click message or room → context menu · wheel → scroll
-  drag → select text into the primary selection (X11 / Wayland)
-  middle-click → paste the primary selection into the composer or prompt
-  drag the divider to resize · F2 hands the mouse back to the terminal
-
-COMMANDS (type /cmd in the composer or M-x cmd)
-"#;
+/// The help screen, laid out as lines: section headings in the accent,
+/// keys and commands in a column of their own.
+fn help_lines() -> Vec<Line<'static>> {
+    let quick: Vec<String> = crate::app::QUICK_REACTIONS.iter().map(|r| clean(r)).collect();
+    let quick = quick.join(" ");
+    let heading = |t: &str| Line::from(Span::styled(t.to_string(), fg(th::accent()).add_modifier(Modifier::BOLD)));
+    let row = |k: &str, d: String| {
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(format!("{k:<HELP_KEY_W$}"), th::key()),
+            Span::raw("  "),
+            Span::styled(clean(&d), th::text()),
+        ])
+    };
+    let mut lines = Vec::new();
+    for (title, rows) in HELP {
+        if !lines.is_empty() {
+            lines.push(Line::from(""));
+        }
+        lines.push(heading(title));
+        for (k, d) in *rows {
+            lines.push(row(k, d.replace("{QUICK}", &quick)));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(heading("Commands  (M-x name, or /name in the composer)"));
+    for (c, d) in crate::app::COMMANDS {
+        lines.push(row(c, d.to_string()));
+    }
+    lines
+}
 
 fn draw_popup(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(popup) = app.popup.as_ref() else { return };
@@ -1829,7 +2267,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, area: Rect) {
             let selected = (*selected).min(matches.len().saturating_sub(1));
             let start = selected.saturating_sub(n.saturating_sub(1));
             for (row, &ri) in matches.iter().skip(start).take(n).enumerate() {
-                let room = &app.rooms[ri];
+                let room = &app.all_rooms[ri];
                 let y = inner.y + 2 + row as u16;
                 let is_sel = start + row == selected;
                 let st = if is_sel { Style::default().bg(th::panel()) } else { Style::default() };
@@ -1852,6 +2290,406 @@ fn draw_popup(f: &mut Frame, app: &mut App, area: Rect) {
                     f.buffer_mut()[(inner.x, y)].set_symbol("▌").set_fg(th::accent());
                 }
                 app.hits.push((rr, Hit::PopupItem(start + row)));
+            }
+        }
+        Popup::Members { editor, selected } => {
+            let matches = app.member_matches(editor.text());
+            let all = app.current.as_ref().and_then(|r| app.members.get(r)).map(|m| m.len());
+            let invited = app
+                .current
+                .as_ref()
+                .and_then(|r| app.members.get(r))
+                .map(|ms| ms.iter().filter(|m| m.invited).count())
+                .unwrap_or(0);
+            // row 0 invites; the members follow
+            let rows = matches.len() + 1;
+            let n = rows.clamp(2, (area.height as usize).saturating_sub(10).clamp(4, 18));
+            let r = centered(area, 86, n as u16 + 4);
+            f.render_widget(Clear, r);
+            let title = match all {
+                Some(k) if invited > 0 => format!("Members  {}  ·  {invited} invited", k - invited),
+                Some(k) => format!("Members  {k}"),
+                None => "Members".into(),
+            };
+            f.render_widget(popup_block(&title), r);
+            app.hits.push((r, Hit::PopupArea));
+            let inner = Rect { x: r.x + 1, y: r.y + 1, width: r.width - 2, height: r.height - 2 };
+            let (_, cur) = editor.layout(1000);
+            let filter_line = if editor.text().is_empty() {
+                Line::from(vec![
+                    Span::styled(" › ", fg(th::accent()).add_modifier(Modifier::BOLD)),
+                    Span::styled("type to filter by name or user ID", muted()),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled(" › ", fg(th::accent()).add_modifier(Modifier::BOLD)),
+                    Span::styled(editor.text().to_string(), th::text()),
+                ])
+            };
+            sl(f.buffer_mut(), inner.x, inner.y, &filter_line, inner.width);
+            f.set_cursor_position((inner.x + 3 + cur.0 as u16, inner.y));
+            ss(f.buffer_mut(), inner.x, inner.y + 1, "─".repeat(inner.width as usize), fg(th::frame()));
+            let ms = app.current.as_ref().and_then(|r| app.members.get(r)).cloned().unwrap_or_default();
+            let selected = (*selected).min(matches.len());
+            let start = selected.saturating_sub(n.saturating_sub(1));
+            // columns: name, role, verification, user ID
+            const NAME_W: usize = 26;
+            const ROLE_W: usize = 11;
+            const VER_W: usize = 12;
+            for row in 0..n.min(rows - start) {
+                let idx = start + row;
+                let y = inner.y + 2 + row as u16;
+                let is_sel = idx == selected;
+                if idx == 0 {
+                    let st = if is_sel { Style::default().bg(th::panel()) } else { Style::default() };
+                    let rr = Rect { x: inner.x, y, width: inner.width, height: 1 };
+                    f.buffer_mut().set_style(rr, st);
+                    let mut spans =
+                        vec![Span::styled(" + Invite someone…", st.fg(th::accent()).add_modifier(Modifier::BOLD))];
+                    if !editor.text().is_empty() {
+                        spans.push(Span::styled(
+                            format!("  search the directory for “{}”", editor.text()),
+                            st.fg(th::muted()),
+                        ));
+                    } else if all.is_none() {
+                        spans.push(Span::styled("    loading members…", st.fg(th::muted())));
+                    }
+                    sl(f.buffer_mut(), inner.x, y, &Line::from(spans), inner.width);
+                    if is_sel {
+                        f.buffer_mut()[(inner.x, y)].set_symbol("▌").set_fg(th::accent());
+                    }
+                    app.hits.push((rr, Hit::PopupItem(0)));
+                    continue;
+                }
+                let m = &ms[matches[idx - 1]];
+                let st = if is_sel { Style::default().bg(th::panel()) } else { Style::default() };
+                let rr = Rect { x: inner.x, y, width: inner.width, height: 1 };
+                f.buffer_mut().set_style(rr, st);
+                let name_st = if is_sel {
+                    st.fg(th::accent()).add_modifier(Modifier::BOLD)
+                } else {
+                    st.fg(user_color(m.user_id.as_str())).add_modifier(Modifier::BOLD)
+                };
+                let role_st = if m.power >= 100 { st.fg(th::accent2()) } else { st.fg(th::subtle()) };
+                let (ver, ver_st) = match m.verified {
+                    Some(true) => ("verified", st.fg(th::good())),
+                    Some(false) => ("unverified", st.fg(th::warm())),
+                    None => ("", st),
+                };
+                let you = if m.user_id == app.me { " (you)" } else { "" };
+                let name = format!("{}{you}", clean(&m.name));
+                let mut spans = vec![
+                    Span::styled(format!(" {:<NAME_W$} ", trunc_w(&name, NAME_W)), name_st),
+                    Span::styled(format!("{:<ROLE_W$}", m.role), role_st),
+                    Span::styled(format!("{ver:<VER_W$}"), ver_st),
+                ];
+                let used: usize = spans.iter().map(|s| s.content.width()).sum();
+                spans.push(Span::styled(
+                    trunc_w(m.user_id.as_str(), (inner.width as usize).saturating_sub(used + 1)),
+                    st.fg(th::muted()),
+                ));
+                sl(f.buffer_mut(), inner.x, y, &Line::from(spans), inner.width);
+                if is_sel {
+                    f.buffer_mut()[(inner.x, y)].set_symbol("▌").set_fg(th::accent());
+                }
+                app.hits.push((rr, Hit::PopupItem(idx)));
+            }
+            let mut hint = hint_line(&[("Enter", "actions"), ("Esc", "close")]);
+            hint.spans.push(Span::raw(" "));
+            let hw = hint.width() as u16;
+            if hw + 4 < r.width {
+                sl(f.buffer_mut(), r.x + r.width - hw - 2, r.y + r.height - 1, &hint, hw);
+            }
+        }
+        Popup::Invite { editor, results, selected, searching, error } => {
+            let cands = crate::app::invite_candidates(editor.text(), results);
+            let n = cands.len().clamp(3, (area.height as usize).saturating_sub(10).clamp(4, 14));
+            let r = centered(area, 86, n as u16 + 4);
+            f.render_widget(Clear, r);
+            let room = app.current_entry().map(|e| e.name.clone()).unwrap_or_default();
+            f.render_widget(popup_block(&format!("Invite to {}", trunc_w(&room, 40))), r);
+            app.hits.push((r, Hit::PopupArea));
+            let inner = Rect { x: r.x + 1, y: r.y + 1, width: r.width - 2, height: r.height - 2 };
+            let (_, cur) = editor.layout(1000);
+            let mut input = vec![Span::styled(" › ", fg(th::accent()).add_modifier(Modifier::BOLD))];
+            if editor.text().is_empty() {
+                input.push(Span::styled("type a name, or a Matrix ID like @someone:server", muted()));
+            } else {
+                input.push(Span::styled(editor.text().to_string(), th::text()));
+            }
+            sl(f.buffer_mut(), inner.x, inner.y, &Line::from(input), inner.width);
+            f.set_cursor_position((inner.x + 3 + cur.0 as u16, inner.y));
+            ss(f.buffer_mut(), inner.x, inner.y + 1, "─".repeat(inner.width as usize), fg(th::frame()));
+            let members = app.current.as_ref().and_then(|r| app.members.get(r)).cloned().unwrap_or_default();
+            if cands.is_empty() {
+                let lines: Vec<Line> = if let Some(e) = error {
+                    vec![Line::from(Span::styled(format!("  The search failed: {e}"), fg(th::bad())))]
+                } else if *searching {
+                    vec![Line::from(Span::styled("  searching…", muted()))]
+                } else if editor.text().trim().chars().count() < 2 {
+                    vec![Line::from(Span::styled("  Type at least two letters of a name.", muted()))]
+                } else {
+                    vec![
+                        Line::from(Span::styled("  Nobody found.", muted())),
+                        Line::from(Span::styled(
+                            "  Many servers only list people who share a room with you or are in a public",
+                            muted(),
+                        )),
+                        Line::from(Span::styled(
+                            "  room; anyone else can be invited by their full Matrix ID.",
+                            muted(),
+                        )),
+                    ]
+                };
+                for (i, l) in lines.iter().enumerate() {
+                    sl(f.buffer_mut(), inner.x, inner.y + 2 + i as u16, l, inner.width);
+                }
+            }
+            let selected = (*selected).min(cands.len().saturating_sub(1));
+            let start = selected.saturating_sub(n.saturating_sub(1));
+            const NAME_W: usize = 30;
+            for (row, hit) in cands.iter().skip(start).take(n).enumerate() {
+                let y = inner.y + 2 + row as u16;
+                let is_sel = start + row == selected;
+                let st = if is_sel { Style::default().bg(th::panel()) } else { Style::default() };
+                let rr = Rect { x: inner.x, y, width: inner.width, height: 1 };
+                f.buffer_mut().set_style(rr, st);
+                let name_st = if is_sel {
+                    st.fg(th::accent()).add_modifier(Modifier::BOLD)
+                } else {
+                    st.fg(user_color(hit.user_id.as_str())).add_modifier(Modifier::BOLD)
+                };
+                let name = hit.name.clone().map(|n| clean(&n)).unwrap_or_else(|| hit.user_id.localpart().to_string());
+                let note = match members.iter().find(|m| m.user_id == hit.user_id) {
+                    Some(m) if m.invited => "invited already",
+                    Some(_) => "in the room",
+                    None => "",
+                };
+                let mut spans = vec![
+                    Span::styled(format!(" {:<NAME_W$} ", trunc_w(&name, NAME_W)), name_st),
+                    Span::styled(hit.user_id.to_string(), st.fg(th::muted())),
+                ];
+                if !note.is_empty() {
+                    let used: usize = spans.iter().map(|s| s.content.width()).sum();
+                    let pad = (inner.width as usize).saturating_sub(used + note.width() + 2);
+                    spans.push(Span::styled(" ".repeat(pad), st));
+                    spans.push(Span::styled(note, st.fg(th::subtle())));
+                }
+                sl(f.buffer_mut(), inner.x, y, &Line::from(spans), inner.width);
+                if is_sel {
+                    f.buffer_mut()[(inner.x, y)].set_symbol("▌").set_fg(th::accent());
+                }
+                app.hits.push((rr, Hit::PopupItem(start + row)));
+            }
+            let mut hint = hint_line(&[("Enter", "invite"), ("Esc", "close")]);
+            hint.spans.push(Span::raw(" "));
+            let hw = hint.width() as u16;
+            if hw + 4 < r.width {
+                sl(f.buffer_mut(), r.x + r.width - hw - 2, r.y + r.height - 1, &hint, hw);
+            }
+        }
+        Popup::Poll { id, selected, chosen } => {
+            let Some((r, own)) = app.poll_results(id) else { return };
+            let ended = r.end_time.is_some();
+            let can_end = own && !ended;
+            let multi = r.max_selections > 1;
+            let n = r.answers.len() + usize::from(can_end);
+            let q = clean(&r.question);
+            let w =
+                (q.width().max(r.answers.iter().map(|a| a.text.width()).max().unwrap_or(0)) + 12).clamp(44, 80) as u16;
+            let rect = centered(area, w, n as u16 + 4);
+            f.render_widget(Clear, rect);
+            f.render_widget(popup_block(if ended { "Poll (ended)" } else { "Vote" }), rect);
+            app.hits.push((rect, Hit::PopupArea));
+            let inner = Rect { x: rect.x + 1, y: rect.y + 1, width: rect.width - 2, height: rect.height - 2 };
+            ss(f.buffer_mut(), inner.x + 1, inner.y, trunc_w(&q, inner.width as usize - 2), th::bold());
+            let mut sub = if multi { format!("choose up to {}", r.max_selections) } else { "choose one".to_string() };
+            if ended {
+                sub = "this poll has ended".into();
+            }
+            ss(f.buffer_mut(), inner.x + 1, inner.y + 1, sub, muted());
+            let selected = (*selected).min(n.saturating_sub(1));
+            for i in 0..n {
+                let y = inner.y + 2 + i as u16;
+                let is_sel = i == selected;
+                let st = if is_sel { Style::default().bg(th::panel()) } else { Style::default() };
+                let rr = Rect { x: inner.x, y, width: inner.width, height: 1 };
+                f.buffer_mut().set_style(rr, st);
+                let line = if let Some(a) = r.answers.get(i) {
+                    let on = chosen.contains(&a.id);
+                    Line::from(vec![
+                        Span::styled(
+                            if on { "  ● " } else { "  ○ " },
+                            st.fg(if on { th::accent() } else { th::frame() }),
+                        ),
+                        Span::styled(
+                            clean(&a.text),
+                            if is_sel { st.fg(th::accent()).add_modifier(Modifier::BOLD) } else { st },
+                        ),
+                    ])
+                } else {
+                    Line::from(Span::styled("  End the poll", st.fg(th::warm())))
+                };
+                sl(f.buffer_mut(), inner.x, y, &line, inner.width);
+                if is_sel {
+                    f.buffer_mut()[(inner.x, y)].set_symbol("▌").set_fg(th::accent());
+                }
+                app.hits.push((rr, Hit::PopupItem(i)));
+            }
+            let pairs: &[(&str, &str)] = if ended {
+                &[("Esc", "close")]
+            } else if multi {
+                &[("Space", "choose"), ("Enter", "vote"), ("Esc", "close")]
+            } else {
+                &[("Enter", "vote"), ("Esc", "close")]
+            };
+            let mut hint = hint_line(pairs);
+            hint.spans.push(Span::raw(" "));
+            let hw = hint.width() as u16;
+            if hw + 4 < rect.width {
+                sl(f.buffer_mut(), rect.x + rect.width - hw - 2, rect.y + rect.height - 1, &hint, hw);
+            }
+        }
+        Popup::Spaces { selected } => {
+            let n = app.spaces.len() + 1;
+            let h = (n as u16 + 2).min(area.height.saturating_sub(4));
+            let r = centered(area, 64, h);
+            f.render_widget(Clear, r);
+            f.render_widget(popup_block("Spaces"), r);
+            app.hits.push((r, Hit::PopupArea));
+            let inner = Rect { x: r.x + 1, y: r.y + 1, width: r.width - 2, height: r.height - 2 };
+            let rows = inner.height as usize;
+            let selected = (*selected).min(n - 1);
+            let start = selected.saturating_sub(rows.saturating_sub(1));
+            for row in 0..rows.min(n - start) {
+                let idx = start + row;
+                let y = inner.y + row as u16;
+                let is_sel = idx == selected;
+                let st = if is_sel { Style::default().bg(th::panel()) } else { Style::default() };
+                let rr = Rect { x: inner.x, y, width: inner.width, height: 1 };
+                f.buffer_mut().set_style(rr, st);
+                let (name, indent, entry) = if idx == 0 {
+                    ("All rooms".to_string(), 0, None)
+                } else {
+                    let e = &app.spaces[idx - 1];
+                    (clean(&e.name), e.level as usize * 2, Some(e))
+                };
+                let current = entry.map(|e| Some(&e.id) == app.space.as_ref()).unwrap_or(app.space.is_none());
+                let name_st = if is_sel || current {
+                    st.fg(th::accent()).add_modifier(Modifier::BOLD)
+                } else {
+                    st.add_modifier(Modifier::BOLD)
+                };
+                let mut spans = vec![
+                    Span::styled(format!(" {}", " ".repeat(indent)), st),
+                    Span::styled(trunc_w(&name, 36usize.saturating_sub(indent)), name_st),
+                ];
+                if current {
+                    spans.push(Span::styled("  shown", st.fg(th::subtle())));
+                }
+                let (unread, hl) = app.space_unread(entry);
+                let badge = match (unread, hl) {
+                    (_, h) if h > 0 => format!("@{h}  {unread}"),
+                    (0, _) => String::new(),
+                    (u, _) => u.to_string(),
+                };
+                let used: usize = spans.iter().map(|s| s.content.width()).sum();
+                let pad = (inner.width as usize).saturating_sub(used + badge.width() + 1);
+                spans.push(Span::styled(" ".repeat(pad), st));
+                spans.push(Span::styled(badge, st.fg(if hl > 0 { th::warm() } else { th::accent() })));
+                sl(f.buffer_mut(), inner.x, y, &Line::from(spans), inner.width);
+                if is_sel {
+                    f.buffer_mut()[(inner.x, y)].set_symbol("▌").set_fg(th::accent());
+                }
+                app.hits.push((rr, Hit::PopupItem(idx)));
+            }
+            let pairs: &[(&str, &str)] = if selected > 0 {
+                &[("Enter", "show"), ("b", "browse & join"), ("Esc", "close")]
+            } else {
+                &[("Enter", "show"), ("Esc", "close")]
+            };
+            let mut hint = hint_line(pairs);
+            hint.spans.push(Span::raw(" "));
+            let hw = hint.width() as u16;
+            if hw + 4 < r.width {
+                sl(f.buffer_mut(), r.x + r.width - hw - 2, r.y + r.height - 1, &hint, hw);
+            }
+        }
+        Popup::SpaceRooms { name, rooms, selected, error, .. } => {
+            let n = rooms.as_ref().map(|r| r.len()).unwrap_or(0);
+            let h = (n.max(2) as u16 + 2).min(area.height.saturating_sub(4));
+            let r = centered(area, 86, h);
+            f.render_widget(Clear, r);
+            f.render_widget(popup_block(&format!("Rooms in {}", trunc_w(name, 50))), r);
+            app.hits.push((r, Hit::PopupArea));
+            let inner = Rect { x: r.x + 1, y: r.y + 1, width: r.width - 2, height: r.height - 2 };
+            match (rooms, error) {
+                (_, Some(e)) => {
+                    ss(f.buffer_mut(), inner.x, inner.y, format!("  Could not load the rooms: {e}"), fg(th::bad()))
+                }
+                (None, _) => ss(f.buffer_mut(), inner.x, inner.y, "  loading…", muted()),
+                (Some(v), _) if v.is_empty() => {
+                    ss(f.buffer_mut(), inner.x, inner.y, "  This space has no rooms.", muted())
+                }
+                _ => {}
+            }
+            let rows = inner.height as usize;
+            let selected = (*selected).min(n.saturating_sub(1));
+            let start = selected.saturating_sub(rows.saturating_sub(1));
+            const NAME_W: usize = 30;
+            for (row, c) in rooms.iter().flatten().skip(start).take(rows).enumerate() {
+                let y = inner.y + row as u16;
+                let is_sel = start + row == selected;
+                let st = if is_sel { Style::default().bg(th::panel()) } else { Style::default() };
+                let rr = Rect { x: inner.x, y, width: inner.width, height: 1 };
+                f.buffer_mut().set_style(rr, st);
+                let name_st = if is_sel {
+                    st.fg(th::accent()).add_modifier(Modifier::BOLD)
+                } else {
+                    st.add_modifier(Modifier::BOLD)
+                };
+                let (state, state_st) = if c.is_space {
+                    ("space ›", st.fg(th::accent2()))
+                } else if c.joined {
+                    ("joined", st.fg(th::good()))
+                } else {
+                    ("join", st.fg(th::accent()))
+                };
+                let mut spans = vec![
+                    Span::styled(format!(" {:<NAME_W$} ", trunc_w(&clean(&c.name), NAME_W)), name_st),
+                    Span::styled(format!("{:<9}", state), state_st),
+                    Span::styled(format!("{:>5}  ", c.members), st.fg(th::subtle())),
+                ];
+                if let Some(t) = &c.topic {
+                    let used: usize = spans.iter().map(|s| s.content.width()).sum();
+                    spans.push(Span::styled(
+                        trunc_w(&clean(&t.replace('\n', " ")), (inner.width as usize).saturating_sub(used + 1)),
+                        st.fg(th::muted()),
+                    ));
+                }
+                sl(f.buffer_mut(), inner.x, y, &Line::from(spans), inner.width);
+                if is_sel {
+                    f.buffer_mut()[(inner.x, y)].set_symbol("▌").set_fg(th::accent());
+                }
+                app.hits.push((rr, Hit::PopupItem(start + row)));
+            }
+            let enter = match rooms.as_ref().and_then(|v| v.get(selected)) {
+                Some(c) if c.is_space => "open",
+                Some(c) if c.joined => "open",
+                Some(_) => "join",
+                None => "",
+            };
+            let mut pairs: Vec<(&str, &str)> = Vec::new();
+            if !enter.is_empty() {
+                pairs.push(("Enter", enter));
+            }
+            pairs.push(("Left", "spaces"));
+            pairs.push(("Esc", "close"));
+            let mut hint = hint_line(&pairs);
+            hint.spans.push(Span::raw(" "));
+            let hw = hint.width() as u16;
+            if hw + 4 < r.width {
+                sl(f.buffer_mut(), r.x + r.width - hw - 2, r.y + r.height - 1, &hint, hw);
             }
         }
         Popup::Menu { x, y, items, selected, .. } => {
@@ -1878,32 +2716,25 @@ fn draw_popup(f: &mut Frame, app: &mut App, area: Rect) {
         Popup::Help { scroll } => {
             let r = centered(area, 90, area.height.saturating_sub(4));
             f.render_widget(Clear, r);
-            let quick: Vec<String> = crate::app::QUICK_REACTIONS.iter().map(|r| clean(r)).collect();
-            let mut text = HELP.replace("{QUICK}", &quick.join(" "));
-            for (c, d) in crate::app::COMMANDS {
-                text.push_str(&format!("  {c:<16} {d}\n"));
-            }
-            let lines: Vec<Line> = text
-                .lines()
-                .map(|l| {
-                    if !l.starts_with(' ') && !l.is_empty() {
-                        Line::from(Span::styled(clean(l), fg(th::accent()).add_modifier(Modifier::BOLD)))
-                    } else {
-                        Line::from(Span::styled(clean(l), th::text()))
-                    }
-                })
-                .collect();
+            let lines = help_lines();
+            // never scroll past the last line
+            let max = (lines.len() as u16).saturating_sub(r.height.saturating_sub(2));
+            let top = (*scroll).min(max);
             app.hits.push((r, Hit::PopupArea));
             f.render_widget(
                 Paragraph::new(lines)
                     .block(popup_block("Help").padding(ratatui::widgets::Padding::horizontal(1)))
-                    .scroll((*scroll, 0)),
+                    .scroll((top, 0)),
                 r,
             );
-            let hint = hint_line(&[("↑↓ PgUp PgDn", "scroll"), ("ESC", "close")]);
-            let hw = hint.width() as u16 + 1;
+            let mut hint = hint_line(&[("Up/Down PgUp/PgDn", "scroll"), ("Esc", "close")]);
+            hint.spans.push(Span::raw(" "));
+            let hw = hint.width() as u16;
             if hw + 4 < r.width {
                 sl(f.buffer_mut(), r.x + r.width - hw - 2, r.y + r.height - 1, &hint, hw);
+            }
+            if top != *scroll {
+                app.popup = Some(Popup::Help { scroll: top });
             }
         }
         Popup::Confirm { question, .. } => {
@@ -2012,7 +2843,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, area: Rect) {
             f.render_widget(Clear, r);
             app.hits.push((r, Hit::PopupArea));
             let mut lines: Vec<Line> = text.lines().map(|l| Line::from(format!(" {}", clean(l)))).collect();
-            lines.push(Line::from(Span::styled(" ESC hides this", muted())));
+            lines.push(Line::from(Span::styled(" Esc hides this", muted())));
             f.render_widget(Paragraph::new(lines).block(popup_block("Verification")), r);
         }
     }

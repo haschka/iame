@@ -2,7 +2,7 @@
 //! timelines, media and verification. Everything here runs in background
 //! tasks and reports to the UI through [`AppEvent`]s.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,8 +11,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use matrix_sdk::{
-    Client, LoopCtrl, Room, RoomState,
-    authentication::matrix::MatrixSession,
+    Client, LoopCtrl, Room, RoomState, SessionChange,
+    authentication::{AuthSession, matrix::MatrixSession, oauth::OAuthSession},
     config::SyncSettings,
     encryption::{
         BackupDownloadStrategy, EncryptionSettings,
@@ -21,7 +21,7 @@ use matrix_sdk::{
     event_handler::Ctx,
     media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings},
     ruma::{
-        OwnedMxcUri, OwnedRoomId, OwnedUserId, UInt, UserId,
+        OwnedEventId, OwnedMxcUri, OwnedRoomId, OwnedUserId, UInt, UserId,
         api::client::filter::FilterDefinition,
         api::client::sync::sync_events::v3::Filter,
         events::{
@@ -39,20 +39,37 @@ use matrix_sdk_base::latest_event::LatestEventValue;
 use matrix_sdk_ui::{
     Timeline,
     eyeball_im::{Vector, VectorDiff},
-    timeline::{TimelineBuilder, TimelineItem, TimelineReadReceiptTracking},
+    timeline::{TimelineBuilder, TimelineFocus, TimelineItem, TimelineReadReceiptTracking},
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc::UnboundedSender};
 
 use crate::config::Paths;
 
+/// A timeline shown in the conversation pane: a room's main timeline,
+/// one of its threads, or its pinned messages.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ViewKey {
+    pub room: OwnedRoomId,
+    /// The thread root, for a thread.
+    pub thread: Option<OwnedEventId>,
+    /// The room's pinned messages.
+    pub pinned: bool,
+}
+
+impl ViewKey {
+    pub fn room(room: OwnedRoomId) -> Self {
+        Self { room, thread: None, pinned: false }
+    }
+}
+
 /// Events sent from background tasks to the UI loop.
 pub enum AppEvent {
     Rooms(Vec<RoomEntry>),
     SyncState(SyncStatus),
-    TimelineReady(OwnedRoomId, Arc<Timeline>, Vector<Arc<TimelineItem>>, futures_util::future::AbortHandle),
-    TimelineDiff(OwnedRoomId, Vec<VectorDiff<Arc<TimelineItem>>>),
-    PaginationDone(OwnedRoomId, bool),
+    TimelineReady(ViewKey, Arc<Timeline>, Vector<Arc<TimelineItem>>, futures_util::future::AbortHandle),
+    TimelineDiff(ViewKey, Vec<VectorDiff<Arc<TimelineItem>>>),
+    PaginationDone(ViewKey, bool),
     Image(String, Option<image::DynamicImage>),
     Status(String),
     Error(String),
@@ -72,6 +89,332 @@ pub enum AppEvent {
     LoggedOut,
     /// Contents of the primary selection, read for a middle-click paste.
     PastePrimary(String),
+    /// The joined members of a room.
+    Members(OwnedRoomId, Vec<MemberInfo>),
+    /// The replies of a thread (root, number of replies it had, then each
+    /// reply's event ID and text, oldest first), for searching a room.
+    ThreadTexts(OwnedEventId, u32, Vec<(OwnedEventId, String)>),
+    /// Answer to user directory search number `.0`.
+    UserSearch(u64, std::result::Result<Vec<UserHit>, String>),
+    /// The joined spaces, top-level ones each followed by their subspaces.
+    Spaces(Vec<SpaceEntry>),
+    /// A voice message is downloaded and can be played.
+    VoiceReady(OwnedEventId, PathBuf),
+    /// The rooms of a space, joined or not (its directory).
+    SpaceRooms(OwnedRoomId, std::result::Result<Vec<SpaceChild>, String>),
+}
+
+/// A joined space, for filtering the room list.
+#[derive(Clone, Debug)]
+pub struct SpaceEntry {
+    pub id: OwnedRoomId,
+    pub name: String,
+    /// 0 for a top-level space, 1 for a space inside one.
+    pub level: u8,
+    /// Every room in the space, including those in its subspaces.
+    pub rooms: HashSet<OwnedRoomId>,
+}
+
+/// A room listed in a space's directory.
+#[derive(Clone, Debug)]
+pub struct SpaceChild {
+    pub id: OwnedRoomId,
+    pub name: String,
+    pub topic: Option<String>,
+    pub members: u64,
+    pub joined: bool,
+    pub is_space: bool,
+    pub via: Vec<matrix_sdk::ruma::OwnedServerName>,
+}
+
+/// The spaces of the space filters: each top-level space with every room
+/// below it, then its subspaces (the SDK lists the direct children of a
+/// top-level space and the whole tree below a subspace).
+fn space_entries(filters: &Vector<matrix_sdk_ui::spaces::SpaceFilter>) -> Vec<SpaceEntry> {
+    let entry = |f: &matrix_sdk_ui::spaces::SpaceFilter, rooms: HashSet<OwnedRoomId>| SpaceEntry {
+        id: f.space_room.room_id.clone(),
+        name: f.space_room.display_name.clone(),
+        level: f.level.min(1),
+        rooms,
+    };
+    let mut out = Vec::new();
+    for top in filters.iter().filter(|f| f.level == 0) {
+        let subs: Vec<_> =
+            filters.iter().filter(|f| f.level > 0 && top.descendants.contains(&f.space_room.room_id)).collect();
+        let mut rooms: HashSet<OwnedRoomId> = top.descendants.iter().cloned().collect();
+        for s in &subs {
+            rooms.extend(s.descendants.iter().cloned());
+        }
+        out.push(entry(top, rooms));
+        for s in subs {
+            out.push(entry(s, s.descendants.iter().cloned().collect()));
+        }
+    }
+    out
+}
+
+/// Every room in the tree of `space`, as its server's hierarchy lists it:
+/// this includes rooms in subspaces we have not joined, whose contents
+/// the joined rooms alone do not tell.
+async fn space_tree(client: &Client, space: &OwnedRoomId) -> HashSet<OwnedRoomId> {
+    use matrix_sdk::ruma::api::client::space::get_hierarchy;
+    let mut out = HashSet::new();
+    let mut from: Option<String> = None;
+    for _ in 0..10 {
+        let mut req = get_hierarchy::v1::Request::new(space.clone());
+        req.from = from.take();
+        req.limit = Some(UInt::from(100u32));
+        let Ok(resp) = client.send(req).await else { break };
+        out.extend(resp.rooms.into_iter().map(|r| r.summary.room_id));
+        match resp.next_batch {
+            Some(t) => from = Some(t),
+            None => break,
+        }
+    }
+    out.remove(space);
+    out
+}
+
+/// Keep the UI's list of spaces current: the SDK's spaces, with the rooms
+/// of each completed from the server's hierarchy.
+fn start_spaces(client: Client, tx: UnboundedSender<AppEvent>) {
+    tokio::spawn(async move {
+        let service = matrix_sdk_ui::spaces::SpaceService::new(client.clone()).await;
+        let (mut filters, mut stream) = service.subscribe_to_space_filters().await;
+        let mut trees: HashMap<OwnedRoomId, HashSet<OwnedRoomId>> = HashMap::new();
+        loop {
+            let mut entries = space_entries(&filters);
+            // what is known now at once, the rest when the server has answered
+            for e in &mut entries {
+                if let Some(t) = trees.get(&e.id) {
+                    e.rooms.extend(t.iter().cloned());
+                }
+            }
+            if tx.send(AppEvent::Spaces(entries.clone())).is_err() {
+                break;
+            }
+            let mut grew = false;
+            for e in &mut entries {
+                let t = space_tree(&client, &e.id).await;
+                if trees.get(&e.id) != Some(&t) {
+                    grew = true;
+                    trees.insert(e.id.clone(), t.clone());
+                }
+                e.rooms.extend(t);
+            }
+            if grew && tx.send(AppEvent::Spaces(entries)).is_err() {
+                break;
+            }
+            // a change of the joined spaces, or every few minutes, since a
+            // room can be added to a space we have not joined
+            match tokio::time::timeout(Duration::from_secs(300), stream.next()).await {
+                Ok(Some(diffs)) => {
+                    for d in diffs {
+                        d.apply(&mut filters);
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+    });
+}
+
+/// Load the directory of a space: the rooms in it, joined or not.
+pub fn load_space_rooms(client: Client, space: OwnedRoomId, tx: UnboundedSender<AppEvent>) {
+    use matrix_sdk_ui::spaces::{SpaceRoomList, room_list::SpaceRoomListPaginationState};
+    tokio::spawn(async move {
+        let list = SpaceRoomList::new(client, space.clone()).await;
+        // a space's directory comes in pages; a few hundred rooms is plenty
+        for _ in 0..20 {
+            if let Err(e) = list.paginate().await {
+                let _ = tx.send(AppEvent::SpaceRooms(space, Err(e.to_string())));
+                return;
+            }
+            if matches!(list.pagination_state(), SpaceRoomListPaginationState::Idle { end_reached: true }) {
+                break;
+            }
+        }
+        let rooms = list
+            .rooms()
+            .await
+            .into_iter()
+            .map(|r| SpaceChild {
+                joined: r.state == Some(RoomState::Joined),
+                is_space: r.room_type == Some(matrix_sdk::ruma::room::RoomType::Space),
+                id: r.room_id,
+                name: r.display_name,
+                topic: r.topic,
+                members: r.num_joined_members,
+                via: r.via,
+            })
+            .collect();
+        let _ = tx.send(AppEvent::SpaceRooms(space, Ok(rooms)));
+    });
+}
+
+/// A user found in the server's user directory.
+#[derive(Clone, Debug)]
+pub struct UserHit {
+    pub user_id: OwnedUserId,
+    pub name: Option<String>,
+}
+
+/// Search the server's user directory for `term` (names and IDs) and
+/// send the result as [`AppEvent::UserSearch`] numbered `seq`. Waits a
+/// moment first, so that typing a name sends one search, not one per key:
+/// the caller only uses the answer to its latest search.
+pub fn search_users(client: Client, seq: u64, term: String, tx: UnboundedSender<AppEvent>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let mut r: std::result::Result<Vec<UserHit>, String> = client
+            .search_users(&term, 30)
+            .await
+            .map(|resp| {
+                resp.results.into_iter().map(|u| UserHit { user_id: u.user_id, name: u.display_name }).collect()
+            })
+            .map_err(|e| e.to_string());
+        // a complete Matrix ID the directory does not list: ask for the
+        // profile, so the dialog can show who it is
+        if let Ok(uid) = UserId::parse(term.trim())
+            && r.as_ref().map(|v| !v.iter().any(|h| h.user_id == uid)).unwrap_or(true)
+            && let Ok(profile) = client.account().fetch_user_profile_of(&uid).await
+        {
+            use matrix_sdk::ruma::api::client::profile::DisplayName;
+            let name = profile.get_static::<DisplayName>().ok().flatten();
+            let hit = UserHit { user_id: uid, name };
+            match &mut r {
+                Ok(v) => v.insert(0, hit),
+                Err(_) => r = Ok(vec![hit]),
+            }
+        }
+        let _ = tx.send(AppEvent::UserSearch(seq, r));
+    });
+}
+
+/// Fetch the text of the replies of each thread in `roots` (root and its
+/// number of replies), decrypted where the keys are at hand, and send it
+/// as [`AppEvent::ThreadTexts`]. A room's main timeline leaves thread
+/// replies out, so this is what lets a search find them.
+pub fn load_thread_texts(room: Room, roots: Vec<(OwnedEventId, u32)>, tx: UnboundedSender<AppEvent>) {
+    use matrix_sdk::room::{IncludeRelations, RelationsOptions};
+    use matrix_sdk::ruma::{api::Direction, events::relation::RelationType};
+    tokio::spawn(async move {
+        for (root, count) in roots {
+            let mut texts: Vec<(OwnedEventId, String)> = Vec::new();
+            let mut from: Option<String> = None;
+            // a few pages are plenty for a thread; stop there regardless
+            for _ in 0..10 {
+                let opts = RelationsOptions {
+                    from: from.take(),
+                    dir: Direction::Backward,
+                    limit: Some(UInt::from(100u32)),
+                    include_relations: IncludeRelations::RelationsOfType(RelationType::Thread),
+                    recurse: false,
+                };
+                let Ok(rel) = room.relations(root.clone(), opts).await else { break };
+                for ev in &rel.chunk {
+                    if let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(m))) =
+                        ev.raw().deserialize()
+                        && let Some(o) = m.as_original()
+                        // edits are relations of the reply, not of the thread
+                        && o.content.relates_to.as_ref().map(|r| r.rel_type()) != Some(Some(RelationType::Replacement))
+                    {
+                        texts.push((o.event_id.clone(), o.content.body().to_string()));
+                    }
+                }
+                match rel.prev_batch_token {
+                    Some(t) => from = Some(t),
+                    None => break,
+                }
+            }
+            texts.reverse();
+            if tx.send(AppEvent::ThreadTexts(root, count, texts)).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+/// A joined member of a room, for the member list and name completion.
+#[derive(Clone, Debug)]
+pub struct MemberInfo {
+    pub user_id: OwnedUserId,
+    pub name: String,
+    /// Sort key: the power level, with room creators (who have unlimited
+    /// power from room version 12) above everyone.
+    pub power: i64,
+    pub role: &'static str,
+    /// Whether their cross-signing identity is verified; `None` when not
+    /// looked up or when they have none.
+    pub verified: Option<bool>,
+    /// Invited, not joined yet.
+    pub invited: bool,
+}
+
+/// Load the joined and invited members of `room` (asking the server for the full list
+/// if lazy loading left it incomplete) and send them as
+/// [`AppEvent::Members`], most powerful first. `verification` also looks
+/// up whether each member is verified, which the member list shows.
+pub fn load_members(client: Client, room: Room, verification: bool, tx: UnboundedSender<AppEvent>) {
+    tokio::spawn(async move {
+        use matrix_sdk::ruma::events::room::power_levels::UserPowerLevel;
+        let wanted = matrix_sdk::RoomMemberships::JOIN | matrix_sdk::RoomMemberships::INVITE;
+        let members = match room.members(wanted).await {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = tx.send(AppEvent::Error(format!("Could not load the members: {e}")));
+                return;
+            }
+        };
+        // verification state is only worth its lookups in rooms of people
+        let verification = verification && members.len() <= 500;
+        let mut out = Vec::with_capacity(members.len());
+        for m in members {
+            let (power, role) = match m.power_level() {
+                UserPowerLevel::Infinite => (i64::MAX, "Owner"),
+                UserPowerLevel::Int(p) => {
+                    let p = i64::from(p);
+                    (
+                        p,
+                        if p >= 100 {
+                            "Admin"
+                        } else if p >= 50 {
+                            "Moderator"
+                        } else {
+                            ""
+                        },
+                    )
+                }
+                _ => (0, ""),
+            };
+            let verified = if verification {
+                match client.encryption().get_user_identity(m.user_id()).await {
+                    Ok(Some(id)) => Some(id.is_verified()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let invited = *m.membership() == matrix_sdk::ruma::events::room::member::MembershipState::Invite;
+            out.push(MemberInfo {
+                user_id: m.user_id().to_owned(),
+                name: m.name().to_string(),
+                power,
+                role: if invited { "invited" } else { role },
+                verified,
+                invited,
+            });
+        }
+        // joined members by power, then the invited
+        out.sort_by(|a, b| {
+            a.invited
+                .cmp(&b.invited)
+                .then(b.power.cmp(&a.power))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        let _ = tx.send(AppEvent::Members(room.room_id().to_owned(), out));
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -116,16 +459,59 @@ pub struct RoomEntry {
     pub encrypted: bool,
     pub topic: String,
     pub members: u64,
+    /// The pinned messages of the room.
+    pub pinned: Vec<OwnedEventId>,
 }
 
 // ---------------------------------------------------------------------------
 // Session handling
 
-#[derive(Serialize, Deserialize)]
+/// What is kept between runs to log in again without asking. A session
+/// is either one of the original Matrix login API (password, SSO) or an
+/// OAuth 2.0 one.
+#[derive(Clone, Serialize, Deserialize)]
 struct SessionFile {
     homeserver: String,
     passphrase: String,
-    session: MatrixSession,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<MatrixSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oauth: Option<OAuthSession>,
+}
+
+impl SessionFile {
+    /// The file for the session `client` has now.
+    fn of(client: &Client, homeserver: String, passphrase: String) -> Result<Self> {
+        let (session, oauth) = match client.session().ok_or_else(|| anyhow!("no session after login"))? {
+            AuthSession::Matrix(s) => (Some(s), None),
+            AuthSession::OAuth(s) => (None, Some(*s)),
+            _ => bail!("unsupported kind of session"),
+        };
+        Ok(Self { homeserver, passphrase, session, oauth })
+    }
+}
+
+/// Write the session file again whenever the client refreshes its access
+/// token (OAuth sessions do every few minutes), so that the next start
+/// has a token that still works.
+pub fn persist_session_changes(client: Client, paths: Paths) {
+    tokio::spawn(async move {
+        let mut changes = client.subscribe_to_session_changes();
+        while let Ok(change) = changes.recv().await {
+            if let SessionChange::TokensRefreshed = change {
+                let Ok(file) = std::fs::read(paths.session_file()) else { continue };
+                let Ok(old) = serde_json::from_slice::<SessionFile>(&file) else { continue };
+                match SessionFile::of(&client, old.homeserver, old.passphrase) {
+                    Ok(new) => {
+                        if let Err(e) = save_session(&paths, &new) {
+                            tracing::warn!("could not save the refreshed session: {e}");
+                        }
+                    }
+                    Err(e) => tracing::warn!("no session to save after refresh: {e}"),
+                }
+            }
+        }
+    });
 }
 
 fn random_passphrase() -> String {
@@ -151,7 +537,12 @@ fn encryption_settings() -> EncryptionSettings {
 async fn build_client(paths: &Paths, homeserver: &str, passphrase: &str, by_server_name: bool) -> Result<Client> {
     let mut b = Client::builder()
         .sqlite_store(paths.store_dir(), Some(passphrase))
-        .with_encryption_settings(encryption_settings());
+        .with_encryption_settings(encryption_settings())
+        // OAuth access tokens expire; refresh them as needed
+        .handle_refresh_tokens()
+        // threads: replies in a thread stay out of the room's main timeline,
+        // and read receipts and unread counts are kept per thread
+        .with_threading_support(matrix_sdk::ThreadingSupport::Enabled { with_subscriptions: false });
     b = if by_server_name { b.server_name_or_homeserver_url(homeserver) } else { b.homeserver_url(homeserver) };
     Ok(b.build().await?)
 }
@@ -177,7 +568,11 @@ pub async fn restore(paths: &Paths) -> Result<Option<Client>> {
     }
     let file: SessionFile = serde_json::from_slice(&std::fs::read(&p)?)?;
     let client = build_client(paths, &file.homeserver, &file.passphrase, false).await?;
-    client.restore_session(file.session).await?;
+    match (file.session, file.oauth) {
+        (_, Some(oauth)) => client.restore_session(oauth).await?,
+        (Some(session), None) => client.restore_session(session).await?,
+        (None, None) => bail!("the session file {} holds no session", p.display()),
+    }
     Ok(Some(client))
 }
 
@@ -229,13 +624,24 @@ pub async fn login_interactive(paths: &Paths) -> Result<Client> {
         (c, None)
     };
     println!("Homeserver: {}", client.homeserver());
+    let device_name = format!("iame on {}", hostname());
+
+    // Servers with OAuth 2.0 (Matrix Authentication Service, as matrix.org
+    // runs) log in through the browser; it is the way they recommend, and
+    // the only one some of them allow.
+    if client.oauth().server_metadata().await.is_ok() {
+        let uid = username.as_deref().and_then(|u| UserId::parse(u).ok());
+        login_oauth(&client, uid.as_deref(), &device_name).await?;
+        save_session(paths, &SessionFile::of(&client, client.homeserver().to_string(), passphrase)?)?;
+        println!("Logged in as {}. Starting…", client.user_id().map(|u| u.to_string()).unwrap_or_default());
+        return Ok(client);
+    }
 
     let types = client.matrix_auth().get_login_types().await?;
     use matrix_sdk::ruma::api::client::session::get_login_types::v3::LoginType;
     let has_password = types.flows.iter().any(|f| matches!(f, LoginType::Password(_)));
     let has_sso = types.flows.iter().any(|f| matches!(f, LoginType::Sso(_)));
 
-    let device_name = format!("iame on {}", hostname());
     let mut use_sso = !has_password && has_sso;
     let mut password = String::new();
     if has_password {
@@ -269,14 +675,68 @@ pub async fn login_interactive(paths: &Paths) -> Result<Client> {
         client.matrix_auth().login_username(&user, &password).initial_device_display_name(&device_name).await?;
     }
 
-    let session = client.matrix_auth().session().ok_or_else(|| anyhow!("no session after login"))?;
-    save_session(paths, &SessionFile { homeserver: client.homeserver().to_string(), passphrase, session })?;
+    save_session(paths, &SessionFile::of(&client, client.homeserver().to_string(), passphrase)?)?;
     println!("Logged in as {}. Starting…", client.user_id().map(|u| u.to_string()).unwrap_or_default());
     Ok(client)
 }
 
+/// Log in with OAuth 2.0: register iame with the server, let the user
+/// log in in their browser, and take the answer on a short-lived web
+/// server on localhost that the browser is sent back to.
+async fn login_oauth(client: &Client, user: Option<&UserId>, device_name: &str) -> Result<()> {
+    use matrix_sdk::authentication::oauth::registration::{ApplicationType, ClientMetadata, Localized, OAuthGrantType};
+    use matrix_sdk::utils::{
+        UrlOrQuery,
+        local_server::{LocalServerBuilder, LocalServerResponse},
+    };
+
+    let page = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>iame</title></head>\
+                <body style=\"font-family:sans-serif;margin:4em\"><h2>Logged in to iame</h2>\
+                <p>You can close this tab and return to the terminal.</p></body></html>";
+    let (redirect_uri, answer) =
+        LocalServerBuilder::new().response(LocalServerResponse::Html(page.into())).spawn().await?;
+
+    let mut metadata = ClientMetadata::new(
+        ApplicationType::Native,
+        vec![OAuthGrantType::AuthorizationCode { redirect_uris: vec![redirect_uri.clone()] }],
+        Localized::new(url::Url::parse("https://github.com/haschka/iame")?, []),
+    );
+    metadata.client_name = Some(Localized::new("iame".to_string(), []));
+    let registration = matrix_sdk::ruma::serde::Raw::new(&metadata)?.into();
+
+    let mut builder = client.oauth().login(redirect_uri, None, Some(registration), None);
+    if let Some(u) = user {
+        builder = builder.user_id_hint(u);
+    }
+    let auth = builder.build().await.context("the server refused the login request")?;
+
+    println!("This server logs in through your browser.");
+    println!("If the browser does not open, visit:\n  {}\n", auth.url);
+    let _ = std::process::Command::new("xdg-open")
+        .arg(auth.url.as_str())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    println!("Waiting for the login to finish in the browser… (C-c to cancel)");
+
+    let Some(query) = answer.await else {
+        client.oauth().abort_login(&auth.state).await;
+        bail!("the browser login did not finish");
+    };
+    client.oauth().finish_login(UrlOrQuery::Query(query.0)).await.context("the login failed")?;
+
+    // the device can only be named after it exists
+    if let Some(device) = client.device_id() {
+        let _ = client.rename_device(device, device_name).await;
+    }
+    Ok(())
+}
+
 pub async fn logout(client: &Client, paths: &Paths) -> Result<()> {
-    let _ = client.logout().await;
+    // the local data goes either way; say so if the server was not told
+    if let Err(e) = client.logout().await {
+        eprintln!("Could not log out on the server ({e}); the session may stay listed among your devices.");
+    }
     let _ = std::fs::remove_file(paths.session_file());
     let _ = std::fs::remove_dir_all(paths.store_dir());
     Ok(())
@@ -296,6 +756,7 @@ pub fn start_sync(client: Client, tx: UnboundedSender<AppEvent>, notify_enabled:
     client.add_event_handler(on_room_message);
     client.add_event_handler(on_to_device_verification_request);
     crate::call::register_handlers(&client);
+    start_spaces(client.clone(), tx.clone());
 
     // room list producer
     {
@@ -502,6 +963,7 @@ fn describe_msgtype(m: &MessageType) -> String {
     match m {
         MessageType::Image(i) => format!("Image: {}", i.filename()),
         MessageType::Video(v) => format!("Video: {}", v.filename()),
+        MessageType::Audio(a) if a.voice.is_some() => "Voice message".into(),
         MessageType::Audio(a) => format!("Audio: {}", a.filename()),
         MessageType::File(f) => format!("File: {}", f.filename()),
         MessageType::Emote(e) => format!("* {}", e.body),
@@ -528,6 +990,9 @@ async fn room_preview(room: &Room, me: Option<&UserId>) -> (String, u64) {
                     },
                     AnySyncMessageLikeEvent::RoomEncrypted(_) => format!("{who}: encrypted message"),
                     AnySyncMessageLikeEvent::Sticker(_) => format!("{who}: sticker"),
+                    AnySyncMessageLikeEvent::UnstablePollStart(_) | AnySyncMessageLikeEvent::PollStart(_) => {
+                        format!("{who}: poll")
+                    }
                     _ => String::new(),
                 }
             }
@@ -632,6 +1097,7 @@ async fn compute_rooms(client: &Client, listened: &mut HashSet<OwnedRoomId>) -> 
             encrypted: room.encryption_state().is_encrypted(),
             topic: room.topic().unwrap_or_default(),
             members: room.joined_members_count(),
+            pinned: room.pinned_event_ids().unwrap_or_default(),
         });
     }
     out.sort_by(|a, b| a.kind.cmp(&b.kind).then(b.last_ts.cmp(&a.last_ts)).then(a.name.cmp(&b.name)));
@@ -641,16 +1107,24 @@ async fn compute_rooms(client: &Client, listened: &mut HashSet<OwnedRoomId>) -> 
 // ---------------------------------------------------------------------------
 // Timelines
 
-/// Build a timeline for `room`. Its initial items, and afterwards its
-/// updates, are delivered in order through the channel, starting with
+/// Build the timeline for `key`: the main timeline of the room, where
+/// replies in threads are left out (the thread root shows a summary
+/// instead), or one thread. Its initial items, and afterwards its updates,
+/// are delivered in order through the channel, starting with
 /// [`AppEvent::TimelineReady`].
-pub async fn open_timeline(room: Room, tx: UnboundedSender<AppEvent>) -> Result<()> {
+pub async fn open_timeline(room: Room, key: ViewKey, tx: UnboundedSender<AppEvent>) -> Result<()> {
+    let focus = match &key.thread {
+        _ if key.pinned => TimelineFocus::PinnedEvents,
+        Some(root) => TimelineFocus::Thread { thread_id: root.clone() },
+        None => TimelineFocus::Live { hide_threaded_events: true },
+    };
     let tl = TimelineBuilder::new(&room)
+        .with_focus(focus)
         .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
         .build()
         .await?;
     let tl = Arc::new(tl);
-    let rid = room.room_id().to_owned();
+    let rid = key;
     let (abort, reg) = futures_util::future::AbortHandle::new_pair();
     let fut = async move {
         let (items, mut stream) = tl.subscribe().await;
@@ -667,10 +1141,10 @@ pub async fn open_timeline(room: Room, tx: UnboundedSender<AppEvent>) -> Result<
     Ok(())
 }
 
-pub fn paginate(tl: Arc<Timeline>, rid: OwnedRoomId, n: u16, tx: UnboundedSender<AppEvent>) {
+pub fn paginate(tl: Arc<Timeline>, rid: ViewKey, n: u16, tx: UnboundedSender<AppEvent>) {
     tokio::spawn(async move {
         let r = tl.paginate_backwards(n).await;
-        tracing::debug!("paginate {rid}: {:?}", r.as_ref().map_err(|e| e.to_string()));
+        tracing::debug!("paginate {rid:?}: {:?}", r.as_ref().map_err(|e| e.to_string()));
         match r {
             Ok(at_start) => {
                 let _ = tx.send(AppEvent::PaginationDone(rid, at_start));
@@ -838,6 +1312,71 @@ pub fn upload_file(tl: Arc<Timeline>, path: PathBuf, tx: UnboundedSender<AppEven
                 let _ = tx.send(AppEvent::Error(format!("Upload failed: {e}")));
             }
         }
+    });
+}
+
+/// Send a recorded voice message: Opus in Ogg, marked as voice, with its
+/// duration and waveform, as Element sends them. The file is removed after.
+pub fn send_voice(
+    tl: Arc<Timeline>,
+    path: PathBuf,
+    duration: Duration,
+    waveform: Vec<f32>,
+    tx: UnboundedSender<AppEvent>,
+) {
+    tokio::spawn(async move {
+        use matrix_sdk::attachment::{AttachmentInfo, BaseAudioInfo};
+        use matrix_sdk_ui::timeline::{AttachmentConfig, AttachmentSource};
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let info = BaseAudioInfo { duration: Some(duration), size: UInt::new(size), waveform: Some(waveform) };
+        let config = AttachmentConfig { info: Some(AttachmentInfo::Voice(info)), ..Default::default() };
+        let mime: mime_guess::mime::Mime = "audio/ogg".parse().expect("a valid MIME type");
+        // named as Element names them: the name is the text of the message
+        // for clients without voice messages
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = tx.send(AppEvent::Error(format!("The recording is gone: {e}")));
+                return;
+            }
+        };
+        let source = AttachmentSource::Data { bytes, filename: "Voice message.ogg".into() };
+        let r = tl.send_attachment(source, mime, config).await;
+        let _ = std::fs::remove_file(&path);
+        let _ = tx.send(match r {
+            Ok(()) => AppEvent::Status("Voice message sent".into()),
+            Err(e) => AppEvent::Error(format!("Sending the voice message failed: {e}")),
+        });
+    });
+}
+
+/// Download a voice message to `path` (once) and report it ready to play.
+pub fn fetch_voice(
+    client: Client,
+    id: OwnedEventId,
+    source: MediaSource,
+    path: PathBuf,
+    tx: UnboundedSender<AppEvent>,
+) {
+    tokio::spawn(async move {
+        if !path.exists() {
+            match fetch_media(&client, source, None).await {
+                Ok(bytes) => {
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    if let Err(e) = std::fs::write(&path, bytes) {
+                        let _ = tx.send(AppEvent::Error(format!("Could not store the voice message: {e}")));
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error(format!("Could not load the voice message: {e}")));
+                    return;
+                }
+            }
+        }
+        let _ = tx.send(AppEvent::VoiceReady(id, path));
     });
 }
 

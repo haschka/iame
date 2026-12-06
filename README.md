@@ -18,6 +18,28 @@ voice/video calls.
 * **Conversations** — display names and profile pictures, messages grouped by
   sender, day dividers, "new" marker, replies, reactions, edits, deletions,
   typing notifications, read receipts, Markdown, desktop notifications.
+* **Threads** — replies in a thread stay out of the room; the message that
+  starts the thread shows how many replies it has and the latest one. Open
+  a thread to read and answer in it, or start one on any message.
+* **Mentions** — complete a name with `Tab` and it is sent as a real mention
+  (a link other clients show as a pill, and a notification for that person);
+  `@room` notifies everyone. Messages that mention you are marked.
+* **Spaces** — the room list shows all rooms or the rooms of one space
+  (with its subspaces), switched with `C-x s` or `[` / `]`; unread messages
+  in other spaces are counted in its title. Browse a space's rooms, joined
+  or not, and join them from there.
+* **Pinned messages** — pin with `P`, see them with `M-x pinned` (or click
+  "N pinned" in the room's title) and jump to where each was sent.
+* **Voice messages** — play them inside iame with a progress bar, seek
+  with `Left` / `Right`; record and send them with `C-c C-a`.
+* **Polls** — results as bars, vote with `Enter`, end your own polls,
+  start one with `/poll Question? | Answer | Answer`.
+* **Locations** — the place and its coordinates; `Enter` opens it on
+  OpenStreetMap. Send one with `/location 48.2082, 16.3738 Stephansplatz`.
+* **Member list** — who is in the room, their role (owner, admin,
+  moderator, invited) and whether they are verified; mention, message or
+  verify them from there. **Invite** people by name: the server's user
+  directory is searched as you type, so you don't need their Matrix ID.
 * **End-to-end encryption** (matrix-rust-sdk): emoji verification with your
   other devices or other users, recovery key and key backup, automatic
   decryption once keys arrive.
@@ -47,6 +69,9 @@ voice/video calls.
 * For calls (optional, cargo feature `calls`, on by default): GStreamer ≥ 1.22
   with the base/good plugins and `webrtcbin`, `dtls`, `srtp`, `nice`
   (libnice), `opus`, `vpx` and `v4l2`
+* For voice messages (optional, cargo feature `voice`, on by default):
+  GStreamer with the base/good plugins and `opus`; without it voice
+  messages open in the external audio player and can't be recorded
 * Optional at runtime: `feh`, `mpv`, `xdg-open`, `notify-send`, `xclip` or
   `wl-copy`
 
@@ -60,7 +85,8 @@ make FEATURES=                    # build without call support (no GStreamer)
 ```
 
 or directly with Cargo: `cargo install --locked --path .`
-(`--no-default-features` disables calls).
+(`--no-default-features` disables calls and voice messages; add
+`--features voice` or `--features calls` to have one of them).
 
 `make dist` creates a source tarball with all crates vendored, for offline
 or distribution builds.
@@ -85,8 +111,10 @@ sudo emerge -av net-im/iame        # USE="calls" for voice/video calls
 iame
 ```
 
-iame asks for your Matrix ID (e.g. `@alice:matrix.org`) and password, or
-uses single sign-on in the browser if your server offers it. If your server
+iame asks for your Matrix ID (e.g. `@alice:matrix.org`). Servers with OAuth
+2.0 login (Matrix Authentication Service, as on matrix.org) log you in in
+your browser; otherwise iame asks for your password, or uses single sign-on
+in the browser if your server offers it. If your server
 can't be discovered automatically you are asked for its URL. The session is
 stored, later starts go straight to your chats.
 
@@ -109,12 +137,18 @@ Press **F1** for the complete list of key bindings, or see `man iame`.
 | Keys | Action |
 |---|---|
 | `C-x b` | switch room (fuzzy search) |
-| `M-↑` / `M-↓`, `M-1` … `M-9` | previous / next room, jump to room *n* |
-| `C-x o`, `Tab` (empty composer) | cycle focus rooms → timeline → composer |
+| `M-Up` / `M-Down`, `M-1` … `M-9` | previous / next room, jump to room *n* |
+| `C-x o`, `Tab` (empty composer) | cycle focus: rooms, timeline, composer |
 | `M-x` | run a command (`join`, `dm`, `upload`, `verify`, `recover`, `call`, …) |
 | `Enter` / `M-Enter`, `C-j` | send / newline |
-| `↑` in an empty composer | select messages |
+| `Up` in an empty composer | select messages |
 | `r` `e` `t` `d` `y` `i` `s` `Enter` | reply, edit, react, delete, copy, info, save, open the selected message |
+| `T` | open the thread of the selected message, or start one; `Esc` returns to the room |
+| `C-c C-l` | members of the room (or click the room's title); its first row invites people, found by name |
+| `C-x s`, `[` `]` in the room list | choose the space whose rooms are listed; browse and join its rooms |
+| `P` | pin or unpin the selected message (`M-x pinned` shows the pinned ones) |
+| `C-c C-a` | record a voice message: `Enter` sends it, `Esc` discards it |
+| `Enter` on a voice message / poll / location | play or pause (`Left` `Right` seek) / vote / open the map |
 | `1` … `8` | quick reactions |
 | `C-r` / `C-s` | search messages backward / forward |
 | `PgUp` `PgDn`, `M-v` `C-v` | scroll |
@@ -123,7 +157,7 @@ Press **F1** for the complete list of key bindings, or see `man iame`.
 | `C-x C-c`, `C-q` | quit |
 
 All usual Emacs editing keys work in the composer and the minibuffer:
-`C-a C-e C-f C-b M-f M-b C-d M-d C-k C-u C-w M-w C-y M-y C-SPC C-t M-u M-l M-c C-/`.
+`C-a C-e C-f C-b M-f M-b C-d M-d C-k C-u C-w M-w C-y M-y C-Space C-t M-u M-l M-c C-/`.
 
 Commands can also be typed as `/command` in the composer; `//text` sends a
 message that starts with a slash.
@@ -137,6 +171,11 @@ reply with `r`, open with `Enter` …), `C-g` cancels. The search is
 case-insensitive unless the query contains capitals. Encrypted rooms can't be
 searched on the server, so iame searches locally and loads older history
 automatically until the beginning of the room.
+
+The search also looks inside threads: a match in a reply stops at the
+message that starts the thread, marked *in its thread*, and `Enter` opens
+the thread with the reply selected. Inside an open thread, the search goes
+through that thread.
 
 ### Calls
 

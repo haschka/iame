@@ -3,6 +3,7 @@
 //! searches the timeline locally and loads older history on demand.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use matrix_sdk::ruma::OwnedEventId;
 use matrix_sdk_ui::timeline::TimelineUniqueId;
 
 use crate::app::{App, Focus, item_body};
@@ -16,6 +17,8 @@ pub struct ISearch {
     pub loading: bool,
     /// Reached the very beginning of the room while failing.
     pub at_beginning: bool,
+    /// The match is in the thread of the selected message: this reply.
+    pub thread_hit: Option<OwnedEventId>,
     prev_selected: Option<TimelineUniqueId>,
     prev_scroll: usize,
     prev_focus: Focus,
@@ -82,6 +85,7 @@ impl App {
             self.error("No room to search in");
             return;
         }
+        self.pending_select = None;
         let (prev_selected, prev_scroll) = self.view().map(|v| (v.selected.clone(), v.scroll)).unwrap_or((None, 0));
         let mut editor = Editor::new();
         editor.multiline = false;
@@ -91,10 +95,37 @@ impl App {
             failing: false,
             loading: false,
             at_beginning: false,
+            thread_hit: None,
             prev_selected,
             prev_scroll,
             prev_focus: self.focus,
         });
+        self.request_thread_texts();
+    }
+
+    /// A room's main timeline leaves thread replies out: fetch the text of
+    /// the threads whose roots are loaded (again, when a thread has grown),
+    /// so that the search finds what was said in them.
+    pub fn request_thread_texts(&mut self) {
+        if self.thread.is_some() || self.pinned_view {
+            return;
+        }
+        let Some(room) = self.current.as_ref().and_then(|r| self.client.get_room(r)) else { return };
+        let Some(v) = self.view() else { return };
+        let roots: Vec<(OwnedEventId, u32)> = v
+            .items
+            .iter()
+            .filter_map(|i| i.as_event())
+            .filter_map(|e| Some((e.event_id()?.to_owned(), e.content().thread_summary()?.num_replies)))
+            .filter(|(id, n)| {
+                !self.thread_texts_pending.contains(id) && self.thread_texts.get(id).map(|t| t.0) != Some(*n)
+            })
+            .collect();
+        if roots.is_empty() {
+            return;
+        }
+        self.thread_texts_pending.extend(roots.iter().map(|r| r.0.clone()));
+        crate::matrix::load_thread_texts(room, roots, self.tx.clone());
     }
 
     /// Search from the selected message (or the end) in the current direction.
@@ -127,16 +158,31 @@ impl App {
             };
             (start..n).collect()
         };
-        let found = order.into_iter().find(|&i| {
-            v.items
-                .get(i)
-                .and_then(|it| it.as_event())
-                .and_then(item_body)
-                .map(|b| matches(&b, &query))
-                .unwrap_or(false)
-        });
+        // a message matches by its own text or, in the room's main
+        // timeline, by a reply in its thread (the nearest one in the
+        // direction of the search)
+        let in_room = self.thread.is_none();
+        let hit = |i: usize| -> Option<Option<OwnedEventId>> {
+            let ev = v.items.get(i)?.as_event()?;
+            if item_body(ev).map(|b| matches(&b, &query)).unwrap_or(false) {
+                return Some(None);
+            }
+            if !in_room {
+                return None;
+            }
+            let (_, replies) = self.thread_texts.get(ev.event_id()?)?;
+            let mut it = replies.iter().filter(|(_, t)| matches(t, &query));
+            let r = if backward { it.next_back() } else { it.next() };
+            r.map(|(id, _)| Some(id.clone()))
+        };
+        let found = order.into_iter().find_map(|i| hit(i).map(|t| (i, t)));
+        let thread_hit = found.as_ref().and_then(|f| f.1.clone());
+        let found = found.map(|f| f.0);
         let at_start = v.at_start;
-        let rid = self.current.clone();
+        if let Some(s) = self.isearch.as_mut() {
+            s.thread_hit = thread_hit;
+        }
+        let rid = self.current_key();
         match found {
             Some(i) => {
                 let v = self.view_mut().unwrap();
@@ -165,6 +211,10 @@ impl App {
 
     /// New items arrived / pagination finished: continue a pending search.
     pub fn isearch_on_more(&mut self, at_start: bool) {
+        if self.isearch.is_none() {
+            return;
+        }
+        self.request_thread_texts();
         let Some(s) = self.isearch.as_mut() else { return };
         if !s.loading {
             return;
@@ -195,6 +245,13 @@ impl App {
                 v.scroll = scroll;
             }
             self.focus = focus;
+        } else if let Some(reply) = s.thread_hit {
+            // the match is in a thread: open it there
+            if let Some(root) = self.selected_event().and_then(|e| e.event_id().map(|e| e.to_owned())) {
+                self.open_thread(root);
+                self.pending_select = Some(reply);
+                self.try_pending_select();
+            }
         } else if self.view().and_then(|v| v.selected.as_ref()).is_some() {
             self.focus = Focus::Timeline;
         }

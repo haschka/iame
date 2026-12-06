@@ -299,7 +299,7 @@ impl App {
         let tx = self.tx.clone();
         let call_id = random_id();
         let party_id = self.party_id();
-        let entry_name = self.rooms.iter().find(|r| r.id == rid).map(|r| r.name.clone()).unwrap_or_default();
+        let entry_name = self.all_rooms.iter().find(|r| r.id == rid).map(|r| r.name.clone()).unwrap_or_default();
         self.call = Some(Call {
             room: rid.clone(),
             peer: me.clone(), // fixed up below once members are known

@@ -29,7 +29,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::config::{Config, Paths};
 use crate::editor::{EditResult, Editor, KillRing};
 use crate::images::ImageCache;
-use crate::matrix::{self, AppEvent, RoomEntry, RoomKind, SyncStatus};
+use crate::matrix::{
+    self, AppEvent, MemberInfo, RoomEntry, RoomKind, SpaceChild, SpaceEntry, SyncStatus, UserHit, ViewKey,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Focus {
@@ -103,11 +105,26 @@ pub enum Hit {
     CallMute,
     CallHangup,
     CallRoom,
+    /// The conversation pane's title: opens the member list.
+    Members,
+    /// The room list's title: opens the spaces.
+    Spaces,
+    /// "N pinned" in the conversation's title.
+    Pinned,
+    /// The title of the pinned messages: back to the room.
+    PinnedBack,
+    /// The title of an open thread: back to the room.
+    ThreadBack,
 }
 
 #[derive(Clone, Debug)]
 pub enum Action {
+    Pin,
+    EndPoll(OwnedEventId),
     Reply,
+    Thread,
+    Mention(OwnedUserId, String),
+    CopyText(String, &'static str),
     Edit,
     React,
     QuickReact(String),
@@ -130,15 +147,75 @@ pub struct MenuItem {
 }
 
 pub enum Popup {
-    RoomSwitcher { editor: Editor, selected: usize },
-    Menu { x: u16, y: u16, items: Vec<MenuItem>, selected: usize, target: Option<TimelineUniqueId> },
-    Help { scroll: u16 },
-    Confirm { question: String, action: Action },
-    Info { title: String, text: String },
-    VerifyRequest { req: VerificationRequest, who: String },
-    VerifyEmoji { sas: SasVerification, emojis: Vec<(String, String)>, decimals: Option<(u16, u16, u16)> },
-    VerifyWaiting { text: String },
-    IncomingCall { who: String, video: bool },
+    RoomSwitcher {
+        editor: Editor,
+        selected: usize,
+    },
+    /// The member list; row 0 is "Invite someone…", the members follow.
+    Members {
+        editor: Editor,
+        selected: usize,
+    },
+    /// Find people in the user directory by name and invite them.
+    Invite {
+        editor: Editor,
+        results: Vec<UserHit>,
+        selected: usize,
+        searching: bool,
+        error: Option<String>,
+    },
+    /// Vote in a poll: its answers, then "End the poll" for its author.
+    Poll {
+        id: OwnedEventId,
+        selected: usize,
+        chosen: Vec<String>,
+    },
+    /// Choose the space whose rooms the room list shows; row 0 is "All rooms".
+    Spaces {
+        selected: usize,
+    },
+    /// The directory of a space: its rooms, joined or not.
+    SpaceRooms {
+        space: OwnedRoomId,
+        name: String,
+        rooms: Option<Vec<SpaceChild>>,
+        selected: usize,
+        error: Option<String>,
+    },
+    Menu {
+        x: u16,
+        y: u16,
+        items: Vec<MenuItem>,
+        selected: usize,
+        target: Option<TimelineUniqueId>,
+    },
+    Help {
+        scroll: u16,
+    },
+    Confirm {
+        question: String,
+        action: Action,
+    },
+    Info {
+        title: String,
+        text: String,
+    },
+    VerifyRequest {
+        req: VerificationRequest,
+        who: String,
+    },
+    VerifyEmoji {
+        sas: SasVerification,
+        emojis: Vec<(String, String)>,
+        decimals: Option<(u16, u16, u16)>,
+    },
+    VerifyWaiting {
+        text: String,
+    },
+    IncomingCall {
+        who: String,
+        video: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -146,6 +223,106 @@ pub enum PromptKind {
     Command,
     React,
     Recover,
+}
+
+/// The rows of the invite dialog: the directory's answer, led by what was
+/// typed when it is a complete Matrix ID the directory did not list.
+pub fn invite_candidates(text: &str, results: &[UserHit]) -> Vec<UserHit> {
+    let mut v = Vec::new();
+    if let Ok(uid) = UserId::parse(text.trim())
+        && !results.iter().any(|r| r.user_id == uid)
+    {
+        v.push(UserHit { user_id: uid, name: None });
+    }
+    v.extend(results.iter().cloned());
+    v
+}
+
+/// The media of a voice message (audio sent as voice), if `ev` is one.
+pub fn voice_source(ev: &EventTimelineItem) -> Option<MediaSource> {
+    match ev.content().as_message()?.msgtype() {
+        MessageType::Audio(a) if a.voice.is_some() => Some(a.source.clone()),
+        _ => None,
+    }
+}
+
+/// Latitude and longitude of a `geo:` URI (`geo:48.2,16.37;u=35`).
+pub fn parse_geo_uri(uri: &str) -> Option<(f64, f64)> {
+    let rest = uri.strip_prefix("geo:")?;
+    let coords = rest.split(';').next()?;
+    let mut it = coords.split(',');
+    let lat: f64 = it.next()?.trim().parse().ok()?;
+    let lon: f64 = it.next()?.trim().parse().ok()?;
+    ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)).then_some((lat, lon))
+}
+
+/// `48.2082, 16.3738 Stephansplatz`, `48.2082 16.3738` or
+/// `geo:48.2082,16.3738 Stephansplatz`: latitude, longitude, description.
+pub fn parse_location_arg(arg: &str) -> Option<(f64, f64, String)> {
+    let arg = arg.trim();
+    if arg.starts_with("geo:") {
+        let (uri, rest) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
+        let (lat, lon) = parse_geo_uri(uri)?;
+        return Some((lat, lon, rest.trim().to_string()));
+    }
+    let mut words = arg.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty());
+    let lat: f64 = words.next()?.parse().ok()?;
+    let lon: f64 = words.next()?.parse().ok()?;
+    let desc = words.collect::<Vec<_>>().join(" ");
+    parse_geo_uri(&format!("geo:{lat},{lon}")).map(|(a, b)| (a, b, desc))
+}
+
+/// The web map of a place.
+pub fn map_url(lat: f64, lon: f64) -> String {
+    format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=17/{lat}/{lon}")
+}
+
+/// A user named in the composer by completing their name.
+#[derive(Clone, Debug)]
+pub struct Mention {
+    pub name: String,
+    pub user_id: OwnedUserId,
+}
+
+/// The message to send for `text`: Markdown, with each mention that is
+/// still in the text turned into a link to the user (which clients show
+/// as a pill) and listed in `m.mentions` (which notifies them). `@room`
+/// mentions the whole room. `m.mentions` is always set, as the spec asks
+/// of clients that support it, so a name typed by hand notifies no one.
+pub fn message_content(text: &str, mentions: &[Mention]) -> RoomMessageEventContentWithoutRelation {
+    use matrix_sdk::ruma::events::{Mentions, room::message::FormattedBody};
+    let mut used: Vec<&Mention> = Vec::new();
+    for m in mentions {
+        if text.contains(&m.name) && !used.iter().any(|u| u.user_id == m.user_id) {
+            used.push(m);
+        }
+    }
+    // longest names first, so "Ann Lee" is linked before "Ann"
+    used.sort_by_key(|m| std::cmp::Reverse(m.name.len()));
+    let mut content = if used.is_empty() {
+        RoomMessageEventContentWithoutRelation::text_markdown(text)
+    } else {
+        // link each name through placeholders, so a name inside another
+        // name's link is not linked twice
+        let mut linked = text.to_string();
+        for (i, m) in used.iter().enumerate() {
+            linked = linked.replace(&m.name, &format!("\u{1}{i}\u{2}"));
+        }
+        for (i, m) in used.iter().enumerate() {
+            let escaped: String =
+                m.name.chars().flat_map(|c| if c.is_ascii_punctuation() { vec!['\\', c] } else { vec![c] }).collect();
+            linked =
+                linked.replace(&format!("\u{1}{i}\u{2}"), &format!("[{escaped}](https://matrix.to/#/{})", m.user_id));
+        }
+        match FormattedBody::markdown(&linked) {
+            Some(html) => RoomMessageEventContentWithoutRelation::text_html(text, html.body),
+            None => RoomMessageEventContentWithoutRelation::text_markdown(text),
+        }
+    };
+    let mut m = Mentions::with_user_ids(used.iter().map(|m| m.user_id.clone()));
+    m.room = text.split(|c: char| !(c.is_alphanumeric() || c == '@')).any(|w| w == "@room");
+    content.mentions = Some(m);
+    content
 }
 
 pub struct Prompt {
@@ -166,7 +343,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("help", "show key bindings and commands"),
     ("join", "<#alias:server|!id> — join a room"),
     ("leave", "leave the current room"),
-    ("invite", "<@user:server> — invite a user to this room"),
+    ("invite", "[name or @user:server] — find people by name and invite them"),
     ("dm", "<@user:server> — open or create a direct chat"),
     ("create", "<name> — create a new encrypted room"),
     ("topic", "<text> — set the room topic"),
@@ -176,6 +353,14 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("plain", "<text> — send without markdown"),
     ("react", "<emoji> — react to the selected message"),
     ("reply", "reply to the selected message"),
+    ("thread", "open the thread of the selected message, or start one"),
+    ("members", "list the members of this room (C-c C-l)"),
+    ("pin", "pin the selected message, or unpin it (P)"),
+    ("poll", "<question> | <answer> | <answer> … — start a poll"),
+    ("location", "<latitude>, <longitude> [description] — send a place"),
+    ("pinned", "show the pinned messages of this room"),
+    ("voice", "record a voice message (C-c C-a)"),
+    ("spaces", "choose the space whose rooms are listed, or browse one (C-x s)"),
     ("edit", "edit the selected (or your last) message"),
     ("delete", "delete the selected message"),
     ("open", "open the selected attachment externally"),
@@ -234,15 +419,47 @@ pub struct App {
     pub paths: Paths,
     pub tx: UnboundedSender<AppEvent>,
     pub me: OwnedUserId,
+    /// The rooms shown in the room list: those of the selected space.
     pub rooms: Vec<RoomEntry>,
+    /// Every joined and invited room.
+    pub all_rooms: Vec<RoomEntry>,
+    pub spaces: Vec<SpaceEntry>,
+    /// The space whose rooms the room list shows; `None` shows all.
+    pub space: Option<OwnedRoomId>,
     pub room_cursor: Option<OwnedRoomId>,
     pub room_scroll: usize,
     pub current: Option<OwnedRoomId>,
-    pub views: HashMap<OwnedRoomId, RoomView>,
+    pub views: HashMap<ViewKey, RoomView>,
+    /// The thread of the current room shown in the conversation pane, if
+    /// one is open (its root event).
+    pub thread: Option<OwnedEventId>,
+    /// The conversation pane shows the current room's pinned messages.
+    pub pinned_view: bool,
     pub focus: Focus,
     pub composer: Editor,
     pub mode: ComposeMode,
-    pub drafts: HashMap<OwnedRoomId, (String, ComposeMode)>,
+    pub drafts: HashMap<ViewKey, (String, ComposeMode, Vec<Mention>)>,
+    /// Joined members per room, for completion and the member list.
+    pub members: HashMap<OwnedRoomId, Vec<MemberInfo>>,
+    /// Names completed into the composer; each one still in the text when
+    /// it is sent becomes a mention of that user.
+    pub mentions: Vec<Mention>,
+    /// Text of the replies of threads, by root (with the number of replies
+    /// when fetched), so a search of the room finds what is in its threads.
+    pub thread_texts: HashMap<OwnedEventId, (u32, Vec<(OwnedEventId, String)>)>,
+    pub thread_texts_pending: std::collections::HashSet<OwnedEventId>,
+    /// A message to select once it shows up in the current timeline (a
+    /// search match inside a thread that is being opened).
+    pub pending_select: Option<OwnedEventId>,
+    /// The voice message playing, by event.
+    pub playing: Option<(OwnedEventId, crate::voice::Player)>,
+    /// A voice message being downloaded to be played.
+    pub voice_loading: Option<OwnedEventId>,
+    /// A voice message being recorded, and its loudness now (0 to 1).
+    pub recorder: Option<crate::voice::Recorder>,
+    pub rec_level: f32,
+    /// Number of the latest user directory search; older answers are dropped.
+    pub user_search_seq: u64,
     pub kill_ring: KillRing,
     pub history: Vec<String>,
     pub hist_pos: Option<usize>,
@@ -268,12 +485,12 @@ pub struct App {
     pub quit: bool,
     pub terminal_focused: bool,
     pub typing_sent: Option<Instant>,
-    pub want_paginate: Option<OwnedRoomId>,
+    pub want_paginate: Option<ViewKey>,
     pub clear_screen: bool,
     pub composer_width: usize,
     pub room_list_width: u16,
     pub verified: Option<bool>,
-    pub opening: Vec<OwnedRoomId>,
+    pub opening: Vec<ViewKey>,
     pub call: Option<crate::call::Call>,
     pub isearch: Option<crate::search::ISearch>,
     pub last_search: String,
@@ -468,6 +685,9 @@ impl App {
         composer.multiline = true;
         let mouse_enabled = cfg.mouse;
         let room_list_width = cfg.room_list_width;
+        let saved_space = std::fs::read_to_string(paths.data_dir.join("space"))
+            .ok()
+            .and_then(|s| OwnedRoomId::try_from(s.trim()).ok());
         let history = std::fs::read_to_string(paths.data_dir.join("history"))
             .map(|s| s.lines().map(|l| l.replace("\\n", "\n")).collect())
             .unwrap_or_default();
@@ -478,14 +698,29 @@ impl App {
             tx,
             me,
             rooms: Vec::new(),
+            all_rooms: Vec::new(),
+            spaces: Vec::new(),
+            space: saved_space,
             room_cursor: None,
             room_scroll: 0,
             current: None,
             views: HashMap::new(),
+            thread: None,
+            pinned_view: false,
             focus: Focus::Composer,
             composer,
             mode: ComposeMode::Normal,
             drafts: HashMap::new(),
+            members: HashMap::new(),
+            mentions: Vec::new(),
+            thread_texts: HashMap::new(),
+            thread_texts_pending: Default::default(),
+            pending_select: None,
+            user_search_seq: 0,
+            playing: None,
+            voice_loading: None,
+            recorder: None,
+            rec_level: 0.0,
             kill_ring: KillRing::default(),
             history,
             hist_pos: None,
@@ -541,9 +776,10 @@ impl App {
     pub fn on_app_event(&mut self, ev: AppEvent) {
         match ev {
             AppEvent::Rooms(rooms) => {
-                self.rooms = rooms;
-                if let Some(c) = self.current.clone() {
-                    self.ensure_timeline(&c);
+                self.all_rooms = rooms;
+                self.apply_space_filter();
+                if let Some(k) = self.current_key() {
+                    self.ensure_timeline(&k);
                 }
                 if self.room_cursor.is_none() {
                     self.room_cursor = self.rooms.first().map(|r| r.id.clone());
@@ -555,6 +791,59 @@ impl App {
                 }
             }
             AppEvent::SyncState(s) => self.sync = s,
+            AppEvent::Spaces(spaces) => {
+                self.spaces = spaces;
+                self.apply_space_filter();
+            }
+            AppEvent::VoiceReady(id, path) => {
+                if self.voice_loading.as_ref() == Some(&id) {
+                    self.voice_loading = None;
+                    self.playing = None;
+                    match crate::voice::Player::start(&path, &self.cfg.audio_sink) {
+                        Ok(p) => self.playing = Some((id, p)),
+                        Err(e) => self.error(format!("Can't play the voice message: {e:#}")),
+                    }
+                }
+            }
+            AppEvent::SpaceRooms(space, r) => {
+                if let Some(Popup::SpaceRooms { space: s, rooms, error, .. }) = self.popup.as_mut()
+                    && *s == space
+                {
+                    match r {
+                        Ok(v) => *rooms = Some(v),
+                        Err(e) => *error = Some(e),
+                    }
+                }
+            }
+            AppEvent::Members(rid, members) => {
+                self.members.insert(rid, members);
+            }
+            AppEvent::UserSearch(seq, r) => {
+                if seq == self.user_search_seq
+                    && let Some(Popup::Invite { results, selected, searching, error, .. }) = self.popup.as_mut()
+                {
+                    *searching = false;
+                    match r {
+                        Ok(found) => {
+                            *results = found;
+                            *error = None;
+                        }
+                        Err(e) => {
+                            results.clear();
+                            *error = Some(e);
+                        }
+                    }
+                    *selected = 0;
+                }
+            }
+            AppEvent::ThreadTexts(root, count, texts) => {
+                self.thread_texts_pending.remove(&root);
+                self.thread_texts.insert(root, (count, texts));
+                // a search that found nothing may find it in this thread
+                if self.isearch.as_ref().map(|s| s.failing).unwrap_or(false) {
+                    self.isearch_step(true);
+                }
+            }
             AppEvent::TimelineReady(rid, tl, items, task) => {
                 if self.views.contains_key(&rid) {
                     task.abort();
@@ -568,8 +857,9 @@ impl App {
                     scroll: 0,
                     selected: None,
                     ensure_visible: false,
-                    paginating: true,
-                    at_start: false,
+                    // the pinned messages come whole; there is no history to page
+                    paginating: !rid.pinned,
+                    at_start: rid.pinned,
                     last_read_sent: None,
                 };
                 self.views.insert(rid.clone(), view);
@@ -578,7 +868,10 @@ impl App {
                     let tl = tl.clone();
                     tokio::spawn(async move { tl.fetch_members().await });
                 }
-                matrix::paginate(tl, rid, 40, self.tx.clone());
+                if !rid.pinned {
+                    matrix::paginate(tl, rid, 40, self.tx.clone());
+                }
+                self.try_pending_select();
             }
             AppEvent::TimelineDiff(rid, diffs) => {
                 if let Some(v) = self.views.get_mut(&rid) {
@@ -586,14 +879,15 @@ impl App {
                     // burst of messages), so "everything loaded" is only trusted
                     // until the next change; the SDK answers instantly if it is
                     // really at the start.
-                    if !diffs.is_empty() {
+                    if !diffs.is_empty() && !rid.pinned {
                         v.at_start = false;
                     }
                     for d in diffs {
                         d.apply(&mut v.items);
                     }
-                    if self.current.as_ref() == Some(&rid) {
+                    if self.current_key().as_ref() == Some(&rid) {
                         self.isearch_on_more(false);
+                        self.try_pending_select();
                     }
                 }
             }
@@ -602,8 +896,9 @@ impl App {
                     v.paginating = false;
                     v.at_start = at_start;
                 }
-                if self.current.as_ref() == Some(&rid) {
+                if self.current_key().as_ref() == Some(&rid) {
                     self.isearch_on_more(at_start);
+                    self.try_pending_select();
                 }
             }
             AppEvent::Image(key, img) => self.images.insert(key, img),
@@ -615,7 +910,10 @@ impl App {
                 let text = text.replace("\r\n", "\n").replace('\r', "\n");
                 if let Some(p) = self.prompt.as_mut() {
                     p.editor.insert_str(&text.replace('\n', " "));
-                } else if let Some(Popup::RoomSwitcher { editor, .. }) = self.popup.as_mut() {
+                } else if let Some(
+                    Popup::RoomSwitcher { editor, .. } | Popup::Members { editor, .. } | Popup::Invite { editor, .. },
+                ) = self.popup.as_mut()
+                {
                     editor.insert_str(&text.replace('\n', " "));
                 } else if self.popup.is_none() && self.current.is_some() {
                     self.focus = Focus::Composer;
@@ -695,6 +993,120 @@ impl App {
         });
     }
 
+    /// Whether something moves on screen (a voice message playing or being
+    /// recorded), so frames are wanted more often than the clock needs.
+    pub fn animating(&self) -> bool {
+        self.playing.is_some() || self.recorder.is_some() || self.voice_loading.is_some()
+    }
+
+    /// The frequent tick while [`Self::animating`]: notice the end of a
+    /// voice message, read the recording level.
+    pub fn tick_media(&mut self) {
+        if let Some((_, p)) = self.playing.as_mut() {
+            match p.finished() {
+                Ok(false) => {}
+                Ok(true) => self.playing = None,
+                Err(e) => {
+                    self.playing = None;
+                    self.error(format!("Playing failed: {e}"));
+                }
+            }
+        }
+        if let Some(r) = self.recorder.as_mut() {
+            match r.poll() {
+                Ok(level) => self.rec_level = level,
+                Err(e) => {
+                    if let Some(r) = self.recorder.take() {
+                        r.cancel();
+                    }
+                    self.error(format!("Recording failed: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Play the selected voice message, or pause / resume it if it is the
+    /// one playing. False if the selected message is not a voice message.
+    fn toggle_voice(&mut self) -> bool {
+        // without GStreamer, voice messages open in the audio player
+        if !cfg!(feature = "voice") {
+            return false;
+        }
+        let Some(ev) = self.selected_event() else { return false };
+        let Some(source) = voice_source(&ev) else { return false };
+        let Some(id) = ev.event_id().map(|e| e.to_owned()) else { return false };
+        if let Some((pid, p)) = self.playing.as_mut()
+            && *pid == id
+        {
+            p.toggle_pause();
+            return true;
+        }
+        self.playing = None;
+        let name: String = id.as_str().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let path = self.paths.cache_dir.join("voice").join(format!("{name}.ogg"));
+        self.voice_loading = Some(id.clone());
+        matrix::fetch_voice(self.client.clone(), id, source, path, self.tx.clone());
+        true
+    }
+
+    /// Seek the selected voice message if it is playing; false otherwise.
+    fn seek_voice(&mut self, secs: i64) -> bool {
+        let sel = self.selected_event().and_then(|e| e.event_id().map(|i| i.to_owned()));
+        match self.playing.as_ref() {
+            Some((id, p)) if Some(id) == sel.as_ref() => {
+                p.seek_by(secs);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Start recording a voice message from the `audio_source` setting.
+    fn start_recording(&mut self) {
+        if self.recorder.is_some() {
+            return;
+        }
+        if self.pinned_view || self.view().is_none() {
+            return self.error("Open a room (or a thread) to record a voice message in");
+        }
+        let dir = self.paths.cache_dir.join("voice");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("recording-{}.ogg", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+        match crate::voice::Recorder::start(&self.cfg.audio_source, &path) {
+            Ok(r) => {
+                self.playing = None;
+                self.recorder = Some(r);
+                self.rec_level = 0.0;
+                self.focus = Focus::Composer;
+            }
+            Err(e) => self.error(format!("Can't record: {e:#}")),
+        }
+    }
+
+    /// Stop recording, and send the voice message or throw it away.
+    fn finish_recording(&mut self, send: bool) {
+        let Some(r) = self.recorder.take() else { return };
+        if !send {
+            r.cancel();
+            return self.info("Voice message discarded");
+        }
+        if r.elapsed() < Duration::from_millis(700) {
+            r.cancel();
+            return self.error("Too short to send · hold on a little longer");
+        }
+        let Some(tl) = self.view().map(|v| v.timeline.clone()) else {
+            r.cancel();
+            return;
+        };
+        match r.stop() {
+            Ok((path, duration, waveform)) => {
+                self.info("Sending the voice message…");
+                matrix::send_voice(tl, path, duration, waveform, self.tx.clone());
+            }
+            Err(e) => self.error(format!("Recording failed: {e:#}")),
+        }
+    }
+
     pub fn tick(&mut self) {
         // expire typing notices
         self.typing.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(30));
@@ -718,8 +1130,9 @@ impl App {
         if !self.cfg.send_read_receipts || !self.terminal_focused {
             return;
         }
-        let Some(rid) = self.current.clone() else { return };
-        let Some(v) = self.views.get_mut(&rid) else { return };
+        let Some(key) = self.current_key() else { return };
+        let rid = key.room.clone();
+        let Some(v) = self.views.get_mut(&key) else { return };
         if v.scroll != 0 {
             return;
         }
@@ -727,7 +1140,7 @@ impl App {
         if latest.is_some() && latest != v.last_read_sent {
             v.last_read_sent = latest;
             let tl = v.timeline.clone();
-            let has_unread = self.rooms.iter().any(|r| r.id == rid && (r.unread > 0 || r.marked_unread));
+            let has_unread = self.all_rooms.iter().any(|r| r.id == rid && (r.unread > 0 || r.marked_unread));
             tokio::spawn(async move {
                 let _ = tl.mark_as_read(ReceiptType::Read).await;
                 if has_unread {
@@ -763,23 +1176,130 @@ impl App {
     // ------------------------------------------------------------------
     // Rooms
 
+    /// Show the rooms of the selected space in the room list.
+    pub fn apply_space_filter(&mut self) {
+        // a space that is gone (left, or not ours any more) shows all again;
+        // before the spaces are known, everything is shown
+        if let Some(s) = &self.space
+            && !self.spaces.is_empty()
+            && !self.spaces.iter().any(|e| &e.id == s)
+        {
+            self.space = None;
+        }
+        let set = self.space.as_ref().and_then(|s| self.spaces.iter().find(|e| &e.id == s)).map(|e| &e.rooms);
+        self.rooms = match set {
+            Some(set) => self.all_rooms.iter().filter(|r| set.contains(&r.id)).cloned().collect(),
+            None => self.all_rooms.clone(),
+        };
+        if self.room_cursor.as_ref().map(|c| self.room_index(c).is_none()).unwrap_or(true) {
+            self.room_cursor = self.rooms.first().map(|r| r.id.clone());
+        }
+    }
+
+    /// Show the rooms of `space` (all rooms for `None`) in the room list.
+    pub fn select_space(&mut self, space: Option<OwnedRoomId>) {
+        self.space = space;
+        let file = self.paths.data_dir.join("space");
+        match &self.space {
+            Some(s) => {
+                let _ = std::fs::write(file, s.as_str());
+            }
+            None => {
+                let _ = std::fs::remove_file(file);
+            }
+        }
+        self.apply_space_filter();
+        self.room_scroll = 0;
+        let name = self.space_name();
+        self.info(format!("Showing {name}"));
+    }
+
+    /// What the room list shows: the space's name, or "all rooms".
+    pub fn space_name(&self) -> String {
+        self.space
+            .as_ref()
+            .and_then(|s| self.spaces.iter().find(|e| &e.id == s))
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| "all rooms".into())
+    }
+
+    /// The previous or next space, "all rooms" being before the first.
+    fn cycle_space(&mut self, delta: i64) {
+        let mut ids: Vec<Option<OwnedRoomId>> = vec![None];
+        ids.extend(self.spaces.iter().map(|s| Some(s.id.clone())));
+        let cur = ids.iter().position(|i| *i == self.space).unwrap_or(0) as i64;
+        let n = ids.len() as i64;
+        let next = ((cur + delta) % n + n) % n;
+        self.select_space(ids[next as usize].clone());
+    }
+
+    /// Unread messages and mentions in the rooms of `space` (all for `None`).
+    pub fn space_unread(&self, space: Option<&SpaceEntry>) -> (u64, u64) {
+        self.all_rooms
+            .iter()
+            .filter(|r| space.map(|s| s.rooms.contains(&r.id)).unwrap_or(true))
+            .fold((0, 0), |(u, h), r| (u + r.unread, h + r.highlight))
+    }
+
+    fn open_spaces(&mut self) {
+        let selected =
+            self.space.as_ref().and_then(|s| self.spaces.iter().position(|e| &e.id == s)).map(|i| i + 1).unwrap_or(0);
+        self.popup = Some(Popup::Spaces { selected });
+    }
+
+    /// Show the directory of `space`: its rooms, to open or join.
+    pub fn browse_space(&mut self, space: OwnedRoomId, name: String) {
+        matrix::load_space_rooms(self.client.clone(), space.clone(), self.tx.clone());
+        self.popup = Some(Popup::SpaceRooms { space, name, rooms: None, selected: 0, error: None });
+    }
+
+    fn space_child_chosen(&mut self, c: SpaceChild) {
+        if c.is_space {
+            return self.browse_space(c.id, c.name);
+        }
+        if c.joined || self.all_rooms.iter().any(|r| r.id == c.id) {
+            self.open_room(c.id);
+            self.focus = Focus::Composer;
+            return;
+        }
+        let (client, tx) = (self.client.clone(), self.tx.clone());
+        self.info(format!("Joining {}…", c.name));
+        tokio::spawn(async move {
+            let target: &matrix_sdk::ruma::RoomOrAliasId = (&*c.id).into();
+            match client.join_room_by_id_or_alias(target, &c.via).await {
+                Ok(room) => {
+                    let _ = tx.send(AppEvent::Status(format!("Joined {}", c.name)));
+                    let _ = tx.send(AppEvent::OpenRoom(room.room_id().to_owned()));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error(format!("Could not join {}: {e}", c.name)));
+                }
+            }
+        });
+    }
+
     pub fn room_index(&self, id: &OwnedRoomId) -> Option<usize> {
         self.rooms.iter().position(|r| &r.id == id)
     }
 
     pub fn current_entry(&self) -> Option<&RoomEntry> {
         let c = self.current.as_ref()?;
-        self.rooms.iter().find(|r| &r.id == c)
+        self.all_rooms.iter().find(|r| &r.id == c)
     }
 
     pub fn open_room(&mut self, rid: OwnedRoomId) {
         if self.current.as_ref() != Some(&rid) {
             self.isearch = None;
+            self.pending_select = None;
         }
         self.room_cursor = Some(rid.clone());
         if self.current.as_ref() != Some(&rid) {
             // save draft, move the read marker of the room we leave
-            if let Some(cur) = self.current.take() {
+            let cur_key = self.current_key();
+            self.current = None;
+            self.thread = None;
+            self.pinned_view = false;
+            if let Some(cur) = cur_key {
                 if self.cfg.send_read_receipts
                     && let Some(v) = self.views.get(&cur)
                     && v.scroll == 0
@@ -789,45 +1309,279 @@ impl App {
                         let _ = tl.mark_as_read(ReceiptType::FullyRead).await;
                     });
                 }
-                let text = self.composer.take();
-                let mode = std::mem::replace(&mut self.mode, ComposeMode::Normal);
-                self.send_typing(false);
-                if !text.is_empty() || !matches!(mode, ComposeMode::Normal) {
-                    self.drafts.insert(cur, (text, mode));
+                if cur.thread.is_some() || cur.pinned {
+                    self.views.remove(&cur);
                 }
+                self.stash_draft(ViewKey { pinned: false, ..cur });
             }
-            if let Some((text, mode)) = self.drafts.remove(&rid) {
-                self.composer.set_text(&text);
-                self.mode = mode;
-            }
+            self.restore_draft(&ViewKey::room(rid.clone()));
             self.current = Some(rid.clone());
             self.hist_pos = None;
-            let is_invite = self.rooms.iter().any(|r| r.id == rid && r.kind == RoomKind::Invite);
+            let is_invite = self.all_rooms.iter().any(|r| r.id == rid && r.kind == RoomKind::Invite);
             if is_invite {
                 self.focus = Focus::Timeline;
             } else if self.focus == Focus::Timeline {
                 self.focus = Focus::Composer;
             }
         }
-        self.ensure_timeline(&rid);
+        if let Some(k) = self.current_key() {
+            self.ensure_timeline(&k);
+        }
     }
 
-    /// Start building the timeline for a joined room if not done yet.
-    pub fn ensure_timeline(&mut self, rid: &OwnedRoomId) {
-        if self.views.contains_key(rid) || self.opening.contains(rid) {
+    /// The timeline shown in the conversation pane.
+    pub fn current_key(&self) -> Option<ViewKey> {
+        Some(ViewKey { room: self.current.clone()?, thread: self.thread.clone(), pinned: self.pinned_view })
+    }
+
+    /// Show the thread starting at `root` in the conversation pane. The
+    /// composer keeps a draft per timeline, so the room's draft waits
+    /// while the thread is open.
+    pub fn open_thread(&mut self, root: OwnedEventId) {
+        self.close_pinned();
+        let Some(cur) = self.current_key() else { return };
+        if cur.thread.as_ref() == Some(&root) {
             return;
         }
-        if self.rooms.iter().any(|r| &r.id == rid && r.kind == RoomKind::Invite) {
+        self.isearch = None;
+        self.stash_draft(cur);
+        self.thread = Some(root);
+        let key = self.current_key().unwrap();
+        self.restore_draft(&key);
+        self.focus = Focus::Composer;
+        self.ensure_timeline(&key);
+        self.info("Thread opened · Esc returns to the room");
+    }
+
+    /// Back from a thread to the room's main timeline.
+    pub fn close_thread(&mut self) {
+        self.pending_select = None;
+        let Some(cur) = self.current_key() else { return };
+        if cur.thread.is_none() {
             return;
         }
-        let Some(room) = self.client.get_room(rid) else { return };
+        self.isearch = None;
+        self.stash_draft(cur.clone());
+        self.thread = None;
+        // the thread's timeline is not kept: it is cheap to build again and
+        // would otherwise keep listening in the background
+        self.views.remove(&cur);
+        let key = self.current_key().unwrap();
+        self.restore_draft(&key);
+        // select the thread root again, where the reader came from
+        if let Some(v) = self.views.get_mut(&key)
+            && let Some(root) = cur.thread.as_ref()
+            && let Some(it) = v.items.iter().find(|i| i.as_event().and_then(|e| e.event_id()) == Some(root.as_ref()))
+        {
+            v.selected = Some(it.unique_id().clone());
+            v.ensure_visible = true;
+            self.focus = Focus::Timeline;
+        }
+    }
+
+    /// Select [`Self::pending_select`] if it has arrived in the current
+    /// timeline, or load older history to look for it.
+    pub fn try_pending_select(&mut self) {
+        let Some(target) = self.pending_select.clone() else { return };
+        let key = self.current_key();
+        let Some(v) = self.view_mut() else { return };
+        if let Some(it) = v.items.iter().find(|i| i.as_event().and_then(|e| e.event_id()) == Some(target.as_ref())) {
+            v.selected = Some(it.unique_id().clone());
+            v.ensure_visible = true;
+            self.pending_select = None;
+            self.focus = Focus::Timeline;
+        } else if !v.paginating && !v.at_start {
+            // not loaded yet (the items of a pagination can arrive after
+            // it reports being done, so it stays pending until then)
+            self.want_paginate = key;
+        }
+    }
+
+    /// Show the pinned messages of the current room. The composer is kept
+    /// for the room: the pinned messages can be read, not answered, here.
+    pub fn open_pinned(&mut self) {
+        if self.pinned_view || self.current.is_none() {
+            return;
+        }
+        self.close_thread();
+        self.isearch = None;
+        self.pinned_view = true;
+        self.focus = Focus::Timeline;
+        if let Some(key) = self.current_key() {
+            self.ensure_timeline(&key);
+        }
+        self.info("Pinned messages · Enter shows one in the room · Esc returns to the room");
+    }
+
+    pub fn close_pinned(&mut self) {
+        if !self.pinned_view {
+            return;
+        }
+        if let Some(cur) = self.current_key() {
+            self.views.remove(&cur);
+        }
+        self.pinned_view = false;
+        self.isearch = None;
+        self.focus = Focus::Composer;
+    }
+
+    /// From the pinned messages, show the selected one where it was sent:
+    /// in the room, or in its thread.
+    fn jump_from_pinned(&mut self) {
+        let Some(ev) = self.selected_event() else { return };
+        let Some(id) = ev.event_id().map(|e| e.to_owned()) else { return };
+        let thread = ev.content().thread_root();
+        self.close_pinned();
+        if let Some(root) = thread {
+            self.open_thread(root);
+        }
+        self.pending_select = Some(id);
+        self.try_pending_select();
+    }
+
+    /// The results of the poll `id` in the current timeline, and whether it
+    /// is ours.
+    pub fn poll_results(&self, id: &OwnedEventId) -> Option<(matrix_sdk_ui::timeline::PollResult, bool)> {
+        use matrix_sdk_ui::timeline::{MsgLikeKind, TimelineItemContent};
+        // the room's own timeline first: it has the votes (a pinned view
+        // holds the poll alone)
+        let room = self.current.clone().map(ViewKey::room);
+        let ev = [room.and_then(|k| self.views.get(&k)), self.view()]
+            .into_iter()
+            .flatten()
+            .find_map(|v| v.items.iter().filter_map(|i| i.as_event()).find(|e| e.event_id() == Some(id.as_ref())))?;
+        match ev.content() {
+            TimelineItemContent::MsgLike(ml) => match &ml.kind {
+                MsgLikeKind::Poll(p) => Some((p.results(), ev.is_own())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Open the vote dialog of the selected message, if it is a poll.
+    fn open_poll(&mut self) -> bool {
+        let Some(id) = self.selected_event().and_then(|e| e.event_id().map(|i| i.to_owned())) else { return false };
+        let Some((r, _)) = self.poll_results(&id) else { return false };
+        let chosen: Vec<String> = r
+            .answers
+            .iter()
+            .filter(|a| r.votes.get(&a.id).map(|v| v.contains(&self.me)).unwrap_or(false))
+            .map(|a| a.id.clone())
+            .collect();
+        let selected = r.answers.iter().position(|a| chosen.contains(&a.id)).unwrap_or(0);
+        self.popup = Some(Popup::Poll { id, selected, chosen });
+        true
+    }
+
+    fn vote(&mut self, id: OwnedEventId, answers: Vec<String>) {
+        use matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent;
+        self.send_event(UnstablePollResponseEventContent::new(answers, id).into(), "Voted");
+    }
+
+    /// Send `content` in the current timeline, and say `done` once sent.
+    fn send_event(&mut self, content: matrix_sdk::ruma::events::AnyMessageLikeEventContent, done: &'static str) {
+        let Some(tl) = self.view().map(|v| v.timeline.clone()) else { return };
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            match tl.send(content).await {
+                Ok(_) => {
+                    let _ = tx.send(AppEvent::Status(done.into()));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error(format!("Sending failed: {e}")));
+                }
+            }
+        });
+    }
+
+    /// `/poll Question | Answer | Answer …`: an open poll, results shown
+    /// to whoever has voted.
+    fn cmd_poll(&mut self, arg: &str) {
+        use matrix_sdk::ruma::events::poll::{
+            start::PollKind,
+            unstable_start::{
+                NewUnstablePollStartEventContent, UnstablePollAnswer, UnstablePollStartContentBlock,
+                UnstablePollStartEventContent,
+            },
+        };
+        let parts: Vec<&str> = arg.split('|').map(str::trim).filter(|s| !s.is_empty()).collect();
+        if parts.len() < 3 || parts.len() > 21 {
+            return self.error("Usage: poll Question? | Answer | Answer … (2 to 20 answers)");
+        }
+        let answers: Vec<UnstablePollAnswer> =
+            parts[1..].iter().enumerate().map(|(i, a)| UnstablePollAnswer::new(format!("a{}", i + 1), *a)).collect();
+        let Ok(answers) = answers.try_into() else { return self.error("Those answers can't make a poll") };
+        let mut block = UnstablePollStartContentBlock::new(parts[0], answers);
+        block.kind = PollKind::Disclosed;
+        let fallback = std::iter::once(parts[0].to_string())
+            .chain(parts[1..].iter().enumerate().map(|(i, a)| format!("{}. {a}", i + 1)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let content = UnstablePollStartEventContent::New(NewUnstablePollStartEventContent::plain_text(fallback, block));
+        self.send_event(content.into(), "Poll sent");
+    }
+
+    /// Pin the selected message, or unpin it if it is pinned.
+    fn cmd_pin(&mut self) {
+        let Some(ev) = self.selected_event() else {
+            return self.error("Select a message first (Up), then P pins it");
+        };
+        let Some(id) = ev.event_id().map(|e| e.to_owned()) else {
+            return self.error("This message hasn't been sent yet");
+        };
+        let Some(room) = self.current.as_ref().and_then(|r| self.client.get_room(r)) else { return };
+        let pinned = self.current_entry().map(|e| e.pinned.contains(&id)).unwrap_or(false);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let r = if pinned { room.unpin_event(&id).await } else { room.pin_event(&id).await };
+            let msg = match r {
+                Ok(_) if pinned => AppEvent::Status("Unpinned the message".into()),
+                Ok(_) => AppEvent::Status("Pinned the message".into()),
+                Err(e) => AppEvent::Error(format!("Could not change the pinned messages: {e}")),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn stash_draft(&mut self, key: ViewKey) {
+        let text = self.composer.take();
+        let mode = std::mem::replace(&mut self.mode, ComposeMode::Normal);
+        let mentions = std::mem::take(&mut self.mentions);
+        self.send_typing(false);
+        if !text.is_empty() || !matches!(mode, ComposeMode::Normal) {
+            self.drafts.insert(key, (text, mode, mentions));
+        }
+    }
+
+    fn restore_draft(&mut self, key: &ViewKey) {
+        if let Some((text, mode, mentions)) = self.drafts.remove(key) {
+            self.composer.set_text(&text);
+            self.mode = mode;
+            self.mentions = mentions;
+        }
+    }
+
+    /// Start building a timeline of a joined room if not done yet.
+    pub fn ensure_timeline(&mut self, key: &ViewKey) {
+        if self.views.contains_key(key) || self.opening.contains(key) {
+            return;
+        }
+        if self.all_rooms.iter().any(|r| r.id == key.room && r.kind == RoomKind::Invite) {
+            return;
+        }
+        let Some(room) = self.client.get_room(&key.room) else { return };
         if room.state() != matrix_sdk::RoomState::Joined {
             return;
         }
         let tx = self.tx.clone();
-        self.opening.push(rid.clone());
+        if key.thread.is_none() && !self.members.contains_key(&key.room) {
+            matrix::load_members(self.client.clone(), room.clone(), false, tx.clone());
+        }
+        self.opening.push(key.clone());
+        let key = key.clone();
         tokio::spawn(async move {
-            if let Err(e) = matrix::open_timeline(room, tx.clone()).await {
+            if let Err(e) = matrix::open_timeline(room, key, tx.clone()).await {
                 let _ = tx.send(AppEvent::Error(format!("Could not open room: {e}")));
             }
         });
@@ -854,11 +1608,11 @@ impl App {
     }
 
     pub fn view(&self) -> Option<&RoomView> {
-        self.views.get(self.current.as_ref()?)
+        self.views.get(&self.current_key()?)
     }
 
     pub fn view_mut(&mut self) -> Option<&mut RoomView> {
-        let c = self.current.clone()?;
+        let c = self.current_key()?;
         self.views.get_mut(&c)
     }
 
@@ -869,6 +1623,7 @@ impl App {
     }
 
     fn select_relative(&mut self, delta: i64) {
+        self.pending_select = None;
         let Some(v) = self.view_mut() else { return };
         let evs = v.event_indices();
         if evs.is_empty() {
@@ -887,7 +1642,7 @@ impl App {
         }
         let new = new.clamp(0, evs.len() as i64 - 1) as usize;
         if new == 0 && !v.at_start && !v.paginating {
-            self.want_paginate = self.current.clone();
+            self.want_paginate = self.current_key();
         }
         let v = self.view_mut().unwrap();
         v.selected = Some(v.items[evs[new]].unique_id().clone());
@@ -895,6 +1650,7 @@ impl App {
     }
 
     fn select_last(&mut self) {
+        self.pending_select = None;
         if let Some(v) = self.view_mut() {
             v.selected = None;
         }
@@ -920,6 +1676,16 @@ impl App {
             return;
         }
         self.mouse_sel = None;
+        // a recording takes the keys: send it or throw it away
+        if self.recorder.is_some() {
+            match key.code {
+                KeyCode::Enter => self.finish_recording(true),
+                KeyCode::Esc => self.finish_recording(false),
+                KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => self.finish_recording(false),
+                _ => {}
+            }
+            return;
+        }
         // Popups first
         if self.popup.is_some() {
             self.popup_key(key);
@@ -1055,6 +1821,7 @@ impl App {
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
                 KeyCode::Char('o') => self.cycle_focus(1),
                 KeyCode::Char('b') => self.open_switcher(),
+                KeyCode::Char('s') => self.open_spaces(),
                 KeyCode::Char('k') => self.confirm_leave(),
                 KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.open_prompt(PromptKind::Command, "M-x ", "upload ~/")
@@ -1092,6 +1859,8 @@ impl App {
                     'h' => self.run_command("hangup"),
                     'z' => self.toggle_mute(),
                     'm' => self.run_command("read"),
+                    'l' => self.cmd_members(),
+                    'a' => self.start_recording(),
                     _ => self.info(format!("C-c {} is undefined", key_name(&key))),
                 }
             }
@@ -1129,6 +1898,10 @@ impl App {
                 if !matches!(self.mode, ComposeMode::Normal) {
                     self.mode = ComposeMode::Normal;
                     self.info("Cancelled");
+                } else if self.pinned_view {
+                    self.close_pinned();
+                } else if self.thread.is_some() {
+                    self.close_thread();
                 }
                 return;
             }
@@ -1153,7 +1926,7 @@ impl App {
                 if let Some(v) = self.view_mut() {
                     v.scroll = usize::MAX / 2;
                 }
-                self.want_paginate = self.current.clone();
+                self.want_paginate = self.current_key();
                 return;
             }
             KeyCode::Char('>') if alt && self.composer.is_empty() => {
@@ -1246,14 +2019,24 @@ impl App {
             return;
         }
         let w = word.trim_start_matches('@').to_lowercase();
+        // recent speakers first, then everyone else in the room
         let mut names: Vec<(String, String)> = Vec::new();
         if let Some(v) = self.view() {
             for it in v.items.iter().rev() {
-                if let Some(ev) = it.as_event() {
+                if let Some(ev) = it.as_event()
+                    && ev.sender() != self.me
+                {
                     let name = sender_name(ev);
-                    if !names.iter().any(|(n, _)| n == &name) {
+                    if !names.iter().any(|(_, u)| u == ev.sender().as_str()) {
                         names.push((name, ev.sender().to_string()));
                     }
+                }
+            }
+        }
+        if let Some(ms) = self.current.as_ref().and_then(|r| self.members.get(r)) {
+            for m in ms {
+                if m.user_id != self.me && !names.iter().any(|(_, u)| u == m.user_id.as_str()) {
+                    names.push((m.name.clone(), m.user_id.to_string()));
                 }
             }
         }
@@ -1267,7 +2050,10 @@ impl App {
         if cands.len() > 1 {
             self.info(cands.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join("  "));
         }
-        let (name, _) = cands[0];
+        let (name, uid) = cands[0];
+        if let Ok(user_id) = OwnedUserId::try_from(uid.as_str()) {
+            self.mentions.push(Mention { name: name.clone(), user_id });
+        }
         let suffix = if word_start == 0 { ": " } else { " " };
         let new = format!("{}{}{}{}", &text[..word_start], name, suffix, &text[cur..]);
         let new_cursor = word_start + name.len() + suffix.len();
@@ -1303,21 +2089,42 @@ impl App {
                     v.selected = None;
                     v.scroll = usize::MAX / 2;
                 }
-                self.want_paginate = self.current.clone();
+                self.want_paginate = self.current_key();
             }
             KeyCode::Char('<') if alt => {
                 if let Some(v) = self.view_mut() {
                     v.selected = None;
                     v.scroll = usize::MAX / 2;
                 }
-                self.want_paginate = self.current.clone();
+                self.want_paginate = self.current_key();
             }
             KeyCode::End => self.select_last(),
             KeyCode::Char('>') if alt => self.select_last(),
             KeyCode::Tab => self.cycle_focus(1),
+            KeyCode::Esc | KeyCode::Char('q') if self.pinned_view => self.close_pinned(),
             KeyCode::Esc | KeyCode::Char('q') => self.leave_timeline(),
             KeyCode::Char('g') if ctrl => self.leave_timeline(),
-            KeyCode::Enter | KeyCode::Char('o') if !ctrl && !alt => self.cmd_open(true),
+            KeyCode::Enter if !ctrl && !alt && self.pinned_view => self.jump_from_pinned(),
+            KeyCode::Enter if !ctrl && !alt && self.open_poll() => {}
+            KeyCode::Enter if !ctrl && !alt && self.toggle_voice() => {}
+            KeyCode::Left if !ctrl && !alt && self.seek_voice(-5) => {}
+            KeyCode::Right if !ctrl && !alt && self.seek_voice(5) => {}
+            KeyCode::Char('P') if !ctrl && !alt => self.cmd_pin(),
+            KeyCode::Enter if !ctrl && !alt => {
+                // a thread root without an attachment opens its thread
+                match self.selected_event() {
+                    Some(ev)
+                        if self.thread.is_none()
+                            && ev.content().thread_summary().is_some()
+                            && item_media(&ev).is_none() =>
+                    {
+                        self.cmd_thread()
+                    }
+                    _ => self.cmd_open(true),
+                }
+            }
+            KeyCode::Char('o') if !ctrl && !alt => self.cmd_open(true),
+            KeyCode::Char('T') if !ctrl && !alt => self.cmd_thread(),
             KeyCode::Char('s') if !ctrl && !alt => self.cmd_open(false),
             KeyCode::Char('r') if !ctrl && !alt => self.cmd_reply(),
             KeyCode::Char('e') if !ctrl && !alt => self.cmd_edit(),
@@ -1341,6 +2148,26 @@ impl App {
         }
     }
 
+    /// Open the thread of the selected message: the one it starts, or a
+    /// new one, which starts when the first reply is sent.
+    fn cmd_thread(&mut self) {
+        if self.thread.is_some() {
+            self.error("Already in a thread · Esc returns to the room");
+            return;
+        }
+        let Some(ev) = self.selected_event() else {
+            self.error("Select a message first (Up), then T opens its thread");
+            return;
+        };
+        let Some(id) = ev.event_id().map(|e| e.to_owned()) else {
+            self.error("This message hasn't been sent yet");
+            return;
+        };
+        // a message that is itself in a thread opens that thread
+        let root = ev.content().thread_root().unwrap_or(id);
+        self.open_thread(root);
+    }
+
     fn leave_timeline(&mut self) {
         if let Some(v) = self.view_mut() {
             v.selected = None;
@@ -1352,6 +2179,8 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
+            KeyCode::Char('[') if !ctrl && !alt => self.cycle_space(-1),
+            KeyCode::Char(']') if !ctrl && !alt => self.cycle_space(1),
             KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => self.move_room_cursor(-1),
             KeyCode::Char('p') if ctrl => self.move_room_cursor(-1),
             KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => self.move_room_cursor(1),
@@ -1534,6 +2363,122 @@ impl App {
         }
     }
 
+    /// Show the member list of the current room. It opens at once with
+    /// what is known and fills in as the full list (with each member's
+    /// verification state) arrives.
+    fn cmd_members(&mut self) {
+        let Some(room) = self.current.as_ref().and_then(|r| self.client.get_room(r)) else {
+            self.error("No room selected");
+            return;
+        };
+        matrix::load_members(self.client.clone(), room, true, self.tx.clone());
+        let mut editor = Editor::new();
+        editor.multiline = false;
+        self.popup = Some(Popup::Members { editor, selected: 0 });
+    }
+
+    /// Members of the current room matching `filter` (by name or user ID),
+    /// as indices into `self.members[current]`.
+    pub fn member_matches(&self, filter: &str) -> Vec<usize> {
+        let Some(ms) = self.current.as_ref().and_then(|r| self.members.get(r)) else { return Vec::new() };
+        if filter.is_empty() {
+            return (0..ms.len()).collect();
+        }
+        let mut v: Vec<(i64, usize)> = ms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                let s = fuzzy_score(filter, &m.name).or_else(|| fuzzy_score(filter, m.user_id.as_str()))?;
+                Some((s, i))
+            })
+            .collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.0));
+        v.into_iter().map(|(_, i)| i).collect()
+    }
+
+    /// Open the invite dialog, searching for `text` if there is any.
+    pub fn open_invite(&mut self, text: &str) {
+        if self.current.is_none() {
+            self.error("No room selected");
+            return;
+        }
+        let mut editor = Editor::new();
+        editor.multiline = false;
+        editor.set_text(text);
+        let searching = self.start_user_search(text);
+        self.popup = Some(Popup::Invite { editor, results: Vec::new(), selected: 0, searching, error: None });
+    }
+
+    /// Search the user directory for `term`; false if it is too short to.
+    fn start_user_search(&mut self, term: &str) -> bool {
+        self.user_search_seq += 1;
+        let term = term.trim();
+        if term.chars().count() < 2 {
+            return false;
+        }
+        matrix::search_users(self.client.clone(), self.user_search_seq, term.to_string(), self.tx.clone());
+        true
+    }
+
+    fn invite_user(&mut self, hit: UserHit) {
+        let Some(room) = self.current.as_ref().and_then(|r| self.client.get_room(r)) else { return };
+        let label = match &hit.name {
+            Some(n) => format!("{n} ({})", hit.user_id),
+            None => hit.user_id.to_string(),
+        };
+        let known = self
+            .current
+            .as_ref()
+            .and_then(|r| self.members.get(r))
+            .and_then(|ms| ms.iter().find(|m| m.user_id == hit.user_id).map(|m| m.invited));
+        match known {
+            Some(false) => return self.error(format!("{label} is already in the room")),
+            Some(true) => return self.error(format!("{label} is invited already")),
+            None => {}
+        }
+        let (client, tx) = (self.client.clone(), self.tx.clone());
+        self.info(format!("Inviting {label}…"));
+        tokio::spawn(async move {
+            match room.invite_user_by_id(&hit.user_id).await {
+                Ok(()) => {
+                    let _ = tx.send(AppEvent::Status(format!("Invited {label}")));
+                    matrix::load_members(client, room, false, tx);
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error(format!("Could not invite {label}: {e}")));
+                }
+            }
+        });
+    }
+
+    fn open_member_menu(&mut self, i: usize) {
+        let Some(m) = self.current.as_ref().and_then(|r| self.members.get(r)).and_then(|ms| ms.get(i)).cloned() else {
+            return;
+        };
+        let mut items = Vec::new();
+        if m.user_id != self.me {
+            items.push(MenuItem {
+                label: "Mention in the message".into(),
+                action: Action::Mention(m.user_id.clone(), m.name.clone()),
+            });
+            items.push(MenuItem {
+                label: "Direct message".into(),
+                action: Action::Command(format!("dm {}", m.user_id)),
+            });
+            if m.verified != Some(true) {
+                items.push(MenuItem {
+                    label: "Verify with emoji".into(),
+                    action: Action::Command(format!("verify {}", m.user_id)),
+                });
+            }
+        }
+        items.push(MenuItem {
+            label: "Copy user ID".into(),
+            action: Action::CopyText(m.user_id.to_string(), "user ID"),
+        });
+        self.popup = Some(Popup::Menu { x: 24, y: 6, items, selected: 0, target: None });
+    }
+
     fn open_switcher(&mut self) {
         let mut editor = Editor::new();
         editor.multiline = false;
@@ -1541,14 +2486,18 @@ impl App {
     }
 
     pub fn switcher_matches(&self, filter: &str) -> Vec<usize> {
-        let mut v: Vec<(i64, usize)> =
-            self.rooms.iter().enumerate().filter_map(|(i, r)| fuzzy_score(filter, &r.name).map(|s| (s, i))).collect();
+        let mut v: Vec<(i64, usize)> = self
+            .all_rooms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| fuzzy_score(filter, &r.name).map(|s| (s, i)))
+            .collect();
         if !filter.is_empty() {
-            v.sort_by(|a, b| b.0.cmp(&a.0).then(self.rooms[b.1].last_ts.cmp(&self.rooms[a.1].last_ts)));
+            v.sort_by(|a, b| b.0.cmp(&a.0).then(self.all_rooms[b.1].last_ts.cmp(&self.all_rooms[a.1].last_ts)));
         } else {
             v.sort_by(|a, b| {
-                let ra = &self.rooms[a.1];
-                let rb = &self.rooms[b.1];
+                let ra = &self.all_rooms[a.1];
+                let rb = &self.all_rooms[b.1];
                 (rb.unread + rb.highlight * 100)
                     .cmp(&(ra.unread + ra.highlight * 100))
                     .then(rb.last_ts.cmp(&ra.last_ts))
@@ -1570,7 +2519,7 @@ impl App {
                 match key.code {
                     KeyCode::Enter => {
                         if let Some(&i) = matches.get(selected) {
-                            let id = self.rooms[i].id.clone();
+                            let id = self.all_rooms[i].id.clone();
                             self.open_room(id);
                             if self.focus == Focus::Rooms {
                                 self.focus = Focus::Composer;
@@ -1591,6 +2540,171 @@ impl App {
                     }
                 }
                 self.popup = Some(Popup::RoomSwitcher { editor, selected });
+            }
+            Popup::Members { mut editor, mut selected } => {
+                if cancel {
+                    return;
+                }
+                let matches = self.member_matches(editor.text());
+                // row 0 is "Invite someone…"; members are rows 1..
+                let last = matches.len();
+                match key.code {
+                    KeyCode::Enter => {
+                        if selected == 0 {
+                            let text = editor.text().to_string();
+                            self.open_invite(&text);
+                        } else if let Some(&i) = matches.get(selected - 1) {
+                            self.open_member_menu(i);
+                        }
+                        return;
+                    }
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1).min(last),
+                    KeyCode::Char('n') if ctrl => selected = (selected + 1).min(last),
+                    KeyCode::Up | KeyCode::BackTab => selected = selected.saturating_sub(1),
+                    KeyCode::Char('p') if ctrl => selected = selected.saturating_sub(1),
+                    KeyCode::PageDown => selected = (selected + 10).min(last),
+                    KeyCode::PageUp => selected = selected.saturating_sub(10),
+                    _ => {
+                        let before = editor.text().to_string();
+                        editor.handle_key(key, &mut self.kill_ring);
+                        if editor.text() != before {
+                            // the best match, or the invite row when nobody matches
+                            selected = if self.member_matches(editor.text()).is_empty() { 0 } else { 1 };
+                        }
+                    }
+                }
+                self.popup = Some(Popup::Members { editor, selected });
+            }
+            Popup::Invite { mut editor, results, mut selected, mut searching, mut error } => {
+                if cancel {
+                    return;
+                }
+                let cands = invite_candidates(editor.text(), &results);
+                let last = cands.len().saturating_sub(1);
+                match key.code {
+                    KeyCode::Enter => {
+                        match cands.get(selected) {
+                            Some(hit) => {
+                                let hit = hit.clone();
+                                self.invite_user(hit);
+                            }
+                            None => {
+                                self.popup = Some(Popup::Invite { editor, results, selected, searching, error });
+                            }
+                        }
+                        return;
+                    }
+                    KeyCode::Down | KeyCode::Tab => selected = (selected + 1).min(last),
+                    KeyCode::Char('n') if ctrl => selected = (selected + 1).min(last),
+                    KeyCode::Up | KeyCode::BackTab => selected = selected.saturating_sub(1),
+                    KeyCode::Char('p') if ctrl => selected = selected.saturating_sub(1),
+                    _ => {
+                        let before = editor.text().to_string();
+                        editor.handle_key(key, &mut self.kill_ring);
+                        if editor.text() != before {
+                            selected = 0;
+                            searching = self.start_user_search(editor.text());
+                            error = None;
+                        }
+                    }
+                }
+                self.popup = Some(Popup::Invite { editor, results, selected, searching, error });
+            }
+            Popup::Poll { id, mut selected, mut chosen } => {
+                if cancel {
+                    return;
+                }
+                let Some((r, own)) = self.poll_results(&id) else { return };
+                let ended = r.end_time.is_some();
+                let can_end = own && !ended;
+                let n = r.answers.len() + usize::from(can_end);
+                let multi = r.max_selections > 1;
+                match key.code {
+                    KeyCode::Enter if can_end && selected == r.answers.len() => {
+                        self.popup = Some(Popup::Confirm {
+                            question: "End the poll? Nobody can vote any more, and everyone sees the results.".into(),
+                            action: Action::EndPoll(id),
+                        });
+                        return;
+                    }
+                    KeyCode::Enter if ended => return self.error("This poll has ended"),
+                    KeyCode::Enter => {
+                        let answer = r.answers.get(selected).map(|a| a.id.clone());
+                        let answers = if multi && !chosen.is_empty() { chosen } else { answer.into_iter().collect() };
+                        self.vote(id, answers);
+                        return;
+                    }
+                    KeyCode::Char(' ') if multi && !ended => {
+                        if let Some(a) = r.answers.get(selected) {
+                            if let Some(i) = chosen.iter().position(|c| c == &a.id) {
+                                chosen.remove(i);
+                            } else if (chosen.len() as u64) < r.max_selections {
+                                chosen.push(a.id.clone());
+                            }
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => {
+                        selected = (selected + 1).min(n.saturating_sub(1))
+                    }
+                    KeyCode::Char('n') if ctrl => selected = (selected + 1).min(n.saturating_sub(1)),
+                    KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => selected = selected.saturating_sub(1),
+                    KeyCode::Char('p') if ctrl => selected = selected.saturating_sub(1),
+                    _ => {}
+                }
+                self.popup = Some(Popup::Poll { id, selected, chosen });
+            }
+            Popup::Spaces { mut selected } => {
+                if cancel {
+                    return;
+                }
+                let last = self.spaces.len();
+                match key.code {
+                    KeyCode::Enter => {
+                        let s = if selected == 0 { None } else { self.spaces.get(selected - 1).map(|s| s.id.clone()) };
+                        self.select_space(s);
+                        return;
+                    }
+                    KeyCode::Char('b') | KeyCode::Right if selected > 0 => {
+                        if let Some(s) = self.spaces.get(selected - 1).cloned() {
+                            self.browse_space(s.id, s.name);
+                        }
+                        return;
+                    }
+                    KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => selected = (selected + 1).min(last),
+                    KeyCode::Char('n') if ctrl => selected = (selected + 1).min(last),
+                    KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => selected = selected.saturating_sub(1),
+                    KeyCode::Char('p') if ctrl => selected = selected.saturating_sub(1),
+                    _ => {}
+                }
+                self.popup = Some(Popup::Spaces { selected });
+            }
+            Popup::SpaceRooms { space, name, rooms, mut selected, error } => {
+                if cancel {
+                    return;
+                }
+                let n = rooms.as_ref().map(|r| r.len()).unwrap_or(0);
+                match key.code {
+                    KeyCode::Enter => {
+                        if let Some(c) = rooms.as_ref().and_then(|r| r.get(selected)).cloned() {
+                            self.space_child_chosen(c);
+                            return;
+                        }
+                    }
+                    KeyCode::Left | KeyCode::Backspace => {
+                        self.open_spaces();
+                        return;
+                    }
+                    KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => {
+                        selected = (selected + 1).min(n.saturating_sub(1))
+                    }
+                    KeyCode::Char('n') if ctrl => selected = (selected + 1).min(n.saturating_sub(1)),
+                    KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => selected = selected.saturating_sub(1),
+                    KeyCode::Char('p') if ctrl => selected = selected.saturating_sub(1),
+                    KeyCode::PageDown => selected = (selected + 10).min(n.saturating_sub(1)),
+                    KeyCode::PageUp => selected = selected.saturating_sub(10),
+                    _ => {}
+                }
+                self.popup = Some(Popup::SpaceRooms { space, name, rooms, selected, error });
             }
             Popup::Menu { x, y, items, mut selected, target } => {
                 if cancel {
@@ -1754,7 +2868,14 @@ impl App {
                     *scroll = if up { scroll.saturating_sub(3) } else { scroll.saturating_add(3) };
                     return;
                 }
-                if let Some(Popup::RoomSwitcher { selected, .. }) = &mut self.popup {
+                if let Some(
+                    Popup::RoomSwitcher { selected, .. }
+                    | Popup::Members { selected, .. }
+                    | Popup::Invite { selected, .. }
+                    | Popup::Spaces { selected }
+                    | Popup::SpaceRooms { selected, .. },
+                ) = &mut self.popup
+                {
                     *selected = if up { selected.saturating_sub(1) } else { *selected + 1 };
                     return;
                 }
@@ -1828,6 +2949,11 @@ impl App {
                     Some(Hit::InviteDecline) => self.run_command("decline"),
                     Some(Hit::CallMute) => self.toggle_mute(),
                     Some(Hit::CallHangup) => self.run_command("hangup"),
+                    Some(Hit::Members) => self.cmd_members(),
+                    Some(Hit::Spaces) => self.open_spaces(),
+                    Some(Hit::Pinned) => self.open_pinned(),
+                    Some(Hit::PinnedBack) => self.close_pinned(),
+                    Some(Hit::ThreadBack) => self.close_thread(),
                     Some(Hit::CallRoom) => {
                         if let Some(r) = self.call.as_ref().map(|c| c.room.clone()) {
                             self.open_room(r);
@@ -1894,9 +3020,36 @@ impl App {
             Popup::RoomSwitcher { editor, .. } => {
                 let matches = self.switcher_matches(editor.text());
                 if let Some(&ri) = matches.get(i) {
-                    let id = self.rooms[ri].id.clone();
+                    let id = self.all_rooms[ri].id.clone();
                     self.open_room(id);
                     self.focus = Focus::Composer;
+                }
+            }
+            Popup::Members { editor, .. } => {
+                if i == 0 {
+                    let text = editor.text().to_string();
+                    self.open_invite(&text);
+                } else if let Some(&mi) = self.member_matches(editor.text()).get(i - 1) {
+                    self.open_member_menu(mi);
+                }
+            }
+            Popup::Invite { editor, results, .. } => {
+                if let Some(hit) = invite_candidates(editor.text(), &results).get(i).cloned() {
+                    self.invite_user(hit);
+                }
+            }
+            Popup::Poll { id, chosen, .. } => {
+                // a click acts like Enter on that row
+                self.popup = Some(Popup::Poll { id, selected: i, chosen });
+                self.popup_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
+            Popup::Spaces { .. } => {
+                let s = if i == 0 { None } else { self.spaces.get(i - 1).map(|s| s.id.clone()) };
+                self.select_space(s);
+            }
+            Popup::SpaceRooms { rooms, .. } => {
+                if let Some(c) = rooms.as_ref().and_then(|r| r.get(i)).cloned() {
+                    self.space_child_chosen(c);
                 }
             }
             Popup::Menu { items, target, .. } => {
@@ -1958,8 +3111,23 @@ impl App {
         if ev.can_be_replied_to() {
             items.push(MenuItem { label: "Reply".into(), action: Action::Reply });
         }
+        if self.thread.is_none() && ev.event_id().is_some() {
+            let label = match ev.content().thread_summary() {
+                Some(ts) => format!(
+                    "Open thread ({} {})",
+                    ts.num_replies,
+                    if ts.num_replies == 1 { "reply" } else { "replies" }
+                ),
+                None => "Reply in thread".into(),
+            };
+            items.push(MenuItem { label, action: Action::Thread });
+        }
         if ev.is_own() && ev.is_editable() {
             items.push(MenuItem { label: "Edit".into(), action: Action::Edit });
+        }
+        if let Some(id) = ev.event_id() {
+            let pinned = self.current_entry().map(|e| e.pinned.iter().any(|p| p == id)).unwrap_or(false);
+            items.push(MenuItem { label: if pinned { "Unpin" } else { "Pin" }.into(), action: Action::Pin });
         }
         if let Some((_, _, kind)) = item_media(ev) {
             let label = match kind {
@@ -1989,7 +3157,7 @@ impl App {
     }
 
     fn open_room_menu(&mut self, id: OwnedRoomId, x: u16, y: u16) {
-        let Some(r) = self.rooms.iter().find(|r| r.id == id) else { return };
+        let Some(r) = self.all_rooms.iter().find(|r| r.id == id) else { return };
         let mut items = vec![MenuItem { label: "Open".into(), action: Action::RoomOpen(id.clone()) }];
         if r.kind == RoomKind::Invite {
             items.push(MenuItem { label: "Accept invite".into(), action: Action::Command("accept".into()) });
@@ -2020,6 +3188,27 @@ impl App {
     fn do_action(&mut self, a: Action) {
         match a {
             Action::Reply => self.cmd_reply(),
+            Action::Thread => self.cmd_thread(),
+            Action::Pin => self.cmd_pin(),
+            Action::EndPoll(id) => {
+                use matrix_sdk::ruma::events::poll::unstable_end::UnstablePollEndEventContent;
+                self.send_event(UnstablePollEndEventContent::new("The poll has ended.", id).into(), "Poll ended");
+            }
+            Action::Mention(user_id, name) => {
+                // put the name where the cursor is, as a mention
+                let text = self.composer.text().to_string();
+                let before = &text[..self.composer.cursor()];
+                let sep = if before.is_empty() || before.ends_with(char::is_whitespace) { "" } else { " " };
+                let suffix = if before.is_empty() { ": " } else { " " };
+                self.composer.insert_str(&format!("{sep}{name}{suffix}"));
+                self.mentions.push(Mention { name, user_id });
+                self.focus = Focus::Composer;
+            }
+            Action::CopyText(text, what) => {
+                self.kill_ring.push(text.clone(), false, false);
+                copy_to_clipboard(&text);
+                self.info(format!("Copied {what} (C-y to yank)"));
+            }
             Action::Edit => self.cmd_edit(),
             Action::React => self.open_react_prompt(),
             Action::QuickReact(r) => self.react(r),
@@ -2034,7 +3223,7 @@ impl App {
             }
             Action::RoomRead(id) => {
                 if let Some(room) = self.client.get_room(&id) {
-                    let tl = self.views.get(&id).map(|v| v.timeline.clone());
+                    let tl = self.views.get(&ViewKey::room(id.clone())).map(|v| v.timeline.clone());
                     tokio::spawn(async move {
                         if let Some(tl) = tl {
                             let _ = tl.mark_as_read(ReceiptType::Read).await;
@@ -2070,10 +3259,11 @@ impl App {
             Action::RoomLeave(id) => {
                 if let Some(room) = self.client.get_room(&id) {
                     let tx = self.tx.clone();
-                    let name = self.rooms.iter().find(|r| r.id == id).map(|r| r.name.clone()).unwrap_or_default();
-                    self.views.remove(&id);
+                    let name = self.all_rooms.iter().find(|r| r.id == id).map(|r| r.name.clone()).unwrap_or_default();
+                    self.views.retain(|k, _| k.room != id);
                     if self.current.as_ref() == Some(&id) {
                         self.current = None;
+                        self.thread = None;
                     }
                     tokio::spawn(async move {
                         match room.leave().await {
@@ -2229,6 +3419,10 @@ impl App {
     }
 
     fn cmd_open(&mut self, open: bool) {
+        // a voice message plays here (a click on it comes this way too)
+        if open && self.toggle_voice() {
+            return;
+        }
         let ev = self.selected_event().or_else(|| {
             let v = self.view()?;
             v.items.iter().rev().filter_map(|i| i.as_event()).find(|e| item_media(e).is_some()).cloned()
@@ -2237,6 +3431,20 @@ impl App {
             self.error("No attachment here");
             return;
         };
+        // a location opens on the map
+        if let Some(m) = ev.content().as_message()
+            && let MessageType::Location(l) = m.msgtype()
+        {
+            match parse_geo_uri(&l.geo_uri) {
+                Some((lat, lon)) => {
+                    let url = map_url(lat, lon);
+                    let _ = matrix::spawn_external(&self.cfg.file_opener, std::path::Path::new(&url));
+                    self.info(format!("Opening {url}"));
+                }
+                None => self.error(format!("Can't read the location {}", l.geo_uri)),
+            }
+            return;
+        }
         let Some((source, filename, kind)) = item_media(&ev) else {
             // maybe a link in the body
             if let Some(body) = item_body(&ev)
@@ -2272,6 +3480,9 @@ impl App {
         if text.trim().is_empty() {
             return;
         }
+        if self.pinned_view && !text.starts_with('/') {
+            return self.error("This shows the pinned messages · Esc returns to the room to write");
+        }
         self.hist_pos = None;
         if self.history.last() != Some(&text) {
             self.history.push(text.clone());
@@ -2288,7 +3499,8 @@ impl App {
         let text = if text.starts_with("//") { text[1..].to_string() } else { text };
         self.composer.take();
         self.send_typing(false);
-        self.send_message(RoomMessageEventContentWithoutRelation::text_markdown(&text));
+        let mentions = std::mem::take(&mut self.mentions);
+        self.send_message(message_content(&text, &mentions));
     }
 
     fn send_message(&mut self, content: RoomMessageEventContentWithoutRelation) {
@@ -2377,8 +3589,9 @@ impl App {
             "leave" => self.confirm_leave(),
             "invite" => {
                 let room = need_room!();
+                // a name (or nothing) opens the search
                 let Ok(uid) = UserId::parse(arg) else {
-                    self.error("Usage: invite @user:server");
+                    self.open_invite(arg);
                     return;
                 };
                 tokio::spawn(async move {
@@ -2493,6 +3706,35 @@ impl App {
                 }
             }
             "reply" => self.cmd_reply(),
+            "thread" => self.cmd_thread(),
+            "members" => self.cmd_members(),
+            "pin" => self.cmd_pin(),
+            "poll" => self.cmd_poll(arg),
+            "location" => {
+                let Some((lat, lon, desc)) = parse_location_arg(arg) else {
+                    return self.error("Usage: location <latitude>, <longitude> [description]");
+                };
+                let Some(tl) = self.view().map(|v| v.timeline.clone()) else { return };
+                let geo = format!("geo:{lat},{lon}");
+                let desc = (!desc.is_empty()).then(|| desc.to_string());
+                let body = match &desc {
+                    Some(d) => format!("{d} ({})", map_url(lat, lon)),
+                    None => format!("Location {}", map_url(lat, lon)),
+                };
+                tokio::spawn(async move {
+                    match tl.send_location(body, geo, desc, None, None, None).await {
+                        Ok(_) => {
+                            let _ = tx.send(AppEvent::Status("Location sent".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::Error(format!("Sending failed: {e}")));
+                        }
+                    }
+                });
+            }
+            "pinned" => self.open_pinned(),
+            "voice" => self.start_recording(),
+            "spaces" => self.open_spaces(),
             "edit" => self.cmd_edit(),
             "delete" | "redact" => self.cmd_delete(),
             "open" => self.cmd_open(true),
@@ -2771,4 +4013,33 @@ fn path_completions(partial: &str) -> Vec<String> {
     out.sort();
     out.truncate(200);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locations() {
+        assert_eq!(parse_geo_uri("geo:48.19885,16.36994;u=10"), Some((48.19885, 16.36994)));
+        assert_eq!(parse_geo_uri("geo:91,0"), None);
+        assert_eq!(
+            parse_location_arg("48.2082, 16.3738 Stephansplatz"),
+            Some((48.2082, 16.3738, "Stephansplatz".to_string()))
+        );
+        assert_eq!(parse_location_arg("48.2082 16.3738"), Some((48.2082, 16.3738, String::new())));
+        assert_eq!(parse_location_arg("geo:48.2,16.3 Wien Mitte"), Some((48.2, 16.3, "Wien Mitte".to_string())));
+        assert_eq!(parse_location_arg("Stephansplatz"), None);
+    }
+
+    #[test]
+    fn mentions_become_links() {
+        let m = vec![Mention { name: "Carol Ann".into(), user_id: "@carol:localhost".try_into().unwrap() }];
+        let c = message_content("Carol Ann: hi @room", &m);
+        let mentions = c.mentions.unwrap();
+        assert!(mentions.room);
+        assert!(mentions.user_ids.contains(<&UserId>::try_from("@carol:localhost").unwrap()));
+        let MessageType::Text(t) = c.msgtype else { panic!("not text") };
+        assert!(t.formatted.unwrap().body.contains(r#"<a href="https://matrix.to/#/@carol:localhost">Carol Ann</a>"#));
+    }
 }

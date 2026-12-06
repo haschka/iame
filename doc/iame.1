@@ -26,9 +26,12 @@ One\-to\-one voice and video calls are supported through GStreamer.
 On the first start
 .B iame
 asks for a Matrix ID (for example
-.IR @alice:matrix.org )
-and a password, or performs single sign\-on in the web browser if the
-homeserver offers it.
+.IR @alice:matrix.org ).
+Homeservers with OAuth 2.0 login (Matrix Authentication Service) are
+logged into in the web browser; otherwise
+.B iame
+asks for a password, or performs single sign\-on in the web browser if
+the homeserver offers it.
 The session is stored and restored on later starts.
 .SH OPTIONS
 .TP
@@ -77,6 +80,10 @@ Previous / next room, jump to room number
 .BR "C\-x o" ", " Tab " (empty composer), " S\-Tab
 Cycle focus between room list, timeline and composer.
 .TP
+.BR "C\-x s" ", " [ ", " "] " "(room list)"
+Choose the space whose rooms the room list shows, or all rooms; see
+.BR SPACES .
+.TP
 .B M\-x
 Run a command (see
 .BR COMMANDS ).
@@ -97,7 +104,7 @@ Leave the current room (asks for confirmation).
 .BR "C\-x C\-c" ", " C\-q
 Quit.
 .TP
-.BR C\-g ", " Escape
+.BR C\-g ", " Esc
 Cancel.
 .TP
 .B F1
@@ -120,6 +127,11 @@ Insert a newline.
 .TP
 .B Tab
 Complete user names and commands.
+A completed name is sent as a mention: a link to the user, which other
+clients show as a pill, listed in the message's mentions so that the user
+is notified.
+.B @room
+in a message notifies the whole room.
 .TP
 .B Up
 (empty composer) Select messages in the timeline.
@@ -128,7 +140,7 @@ Complete user names and commands.
 Previous / next entry of the input history.
 .TP
 .B Esc
-Cancel a reply or edit.
+Cancel a reply or edit; with neither, leave an open thread.
 .PP
 Emacs editing:
 .BR C\-a ", " C\-e ", " C\-f ", " C\-b ", " M\-f ", " M\-b
@@ -137,7 +149,7 @@ Emacs editing:
 (delete and kill),
 .BR M\-w ", " C\-y ", " M\-y
 (copy, yank, yank\-pop),
-.B C\-SPC
+.B C\-Space
 (mark),
 .B C\-t
 (transpose),
@@ -164,6 +176,34 @@ Quick reactions.
 .TP
 .BR Enter ", " o
 Open the attachment or link with the external viewer.
+.B Enter
+on the first message of a thread without an attachment opens the thread.
+.TP
+.B T
+Open the thread of the message, or start a new one on it.
+Replies in a thread are not shown in the room; the message that starts
+the thread shows how many there are and the latest one.
+In a thread, the composer replies in the thread and
+.B Esc
+returns to the room.
+.TP
+.B P
+Pin the message, or unpin it.
+.B M\-x pinned
+(or a click on
+.I N pinned
+in the title of the conversation) shows the pinned messages;
+.B Enter
+there shows one where it was sent.
+.TP
+.B Enter
+on a voice message plays it in
+.B iame
+with a progress bar, or pauses it;
+.BR Left " and " Right
+go back and ahead 5 seconds.
+On a poll it opens the vote (and, for your own poll, ending it); on a
+location it opens the place on OpenStreetMap.
 .TP
 .B s
 Save the attachment to the download directory.
@@ -196,6 +236,28 @@ Upload a file.
 .B C\-c C\-k
 Cancel reply or edit.
 .TP
+.B C\-c C\-l
+List the members of the room, with their role and verification state;
+type to filter,
+.B Enter
+to mention, message or verify a member or copy their user ID.
+Clicking the title of the conversation does the same.
+The first row,
+.BR "Invite someone" ,
+opens the invite dialog with what was typed.
+.TP
+.B C\-c C\-a
+Record a voice message from the
+.B audio_source
+setting (the microphone);
+.B Enter
+sends it,
+.B Esc
+throws it away.
+It is played on the
+.B audio_sink
+setting.
+.TP
 .BR "C\-c C\-v" ", " "C\-c C\-m"
 Verify this session / mark the room as read.
 .TP
@@ -227,6 +289,12 @@ beginning of the room is reached.
 ends the search at the match (so it can be replied to or opened),
 .B C\-g
 cancels and returns to the previous position.
+.PP
+The search of a room also looks into its threads: a match in a reply
+stops at the first message of the thread, and
+.B Enter
+opens the thread with the matching reply selected.
+In an open thread the search goes through that thread.
 .SH MOUSE
 Click a room to open it, click a message to select it, double\-click a
 message or click an image to open it.
@@ -255,8 +323,14 @@ Join a room.
 .B leave
 Leave the current room.
 .TP
-.BI invite " @user:server"
-Invite a user.
+.BI invite " [name or @user:server]"
+Invite someone to the room.
+With a Matrix ID, invite that user; otherwise open a dialog that searches
+the homeserver's user directory by name as you type and shows each
+person's name next to their ID.
+Many homeservers only list people who share a room with you or are in a
+public room; anyone else can be invited by their full ID, whose profile
+name is looked up and shown.
 .TP
 .BI dm " @user:server"
 Open or create a direct chat.
@@ -275,6 +349,12 @@ Send an emote / a message without Markdown.
 .TP
 .BR react ", " reply ", " edit ", " delete ", " open ", " save
 Act on the selected message.
+.TP
+.B thread
+Open the thread of the selected message, or start one.
+.TP
+.B members
+List the members of the room.
 .TP
 .BI search " [text]"
 Start an incremental search.
@@ -324,6 +404,31 @@ Keep it safe: the keys of this device are stored in the data directory
 (see
 .BR FILES )
 and are lost with it.
+.SH SPACES
+The room list shows all rooms, or the rooms of one space together with
+those of its subspaces.
+The space shown names the room list; unread messages in rooms outside it
+are counted there as
+.IR "+N elsewhere" .
+.B C\-x s
+(or a click on that title) lists the spaces with their unread counts;
+.B Enter
+shows one,
+.B b
+browses its rooms, joined or not:
+.B Enter
+there opens a room, joins it, or goes into a subspace.
+The choice is kept between runs.
+.SH POLLS AND LOCATIONS
+.TP
+.BI poll " Question? | Answer | Answer ..."
+Start a poll with 2 to 20 answers. Results are shown to whoever has voted,
+and to everyone when the poll ends.
+.TP
+.BI location " latitude, longitude [description]"
+Send a place (also accepts a
+.B geo:
+URI).
 .SH CALLS
 Voice and video calls work in direct chats with exactly one other person
 and use the Matrix VoIP protocol supported by Element Web and Element

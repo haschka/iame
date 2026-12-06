@@ -14,9 +14,11 @@ categories = ["command-line-utilities", "network-programming"]
 exclude = ["/packaging", "/.github", "/doc/screenshot.png"]
 
 [features]
-default = ["calls"]
+default = ["calls", "voice"]
 # 1:1 voice and video calls via GStreamer (needs GStreamer >= 1.22 with webrtc)
 calls = ["dep:gstreamer", "dep:gstreamer-sdp", "dep:gstreamer-webrtc"]
+# playing voice messages inside iame and recording them, via GStreamer
+voice = ["dep:gstreamer"]
 
 [dependencies]
 anyhow = "1.0.105"

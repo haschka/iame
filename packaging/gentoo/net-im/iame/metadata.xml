@@ -9,10 +9,12 @@
 		(rooms and conversation), Emacs key bindings, mouse support, end-to-end
 		encryption with emoji verification and recovery keys, profile pictures
 		and inline images (sixel or Unicode half blocks), incremental message
-		search and 1:1 voice/video calls via GStreamer.
+		search, threads, mentions, spaces, polls, voice messages and 1:1
+		voice/video calls via GStreamer.
 	</longdescription>
 	<use>
 		<flag name="calls">Enable 1:1 voice and video calls using <pkg>media-libs/gstreamer</pkg> and webrtcbin</flag>
+		<flag name="voice">Play voice messages inside iame and record them, using <pkg>media-libs/gstreamer</pkg></flag>
 	</use>
 	<upstream>
 		<remote-id type="github">haschka/iame</remote-id>

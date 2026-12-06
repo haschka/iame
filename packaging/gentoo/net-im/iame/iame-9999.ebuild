@@ -7,7 +7,7 @@ RUST_MIN_VER="1.96.0"
 
 inherit cargo git-r3
 
-DESCRIPTION="Friendly terminal Matrix client with Emacs keys, mouse, E2EE, images and calls"
+DESCRIPTION="Friendly terminal Matrix client with Emacs keys, mouse, E2EE, images, voice messages and calls"
 # TODO: adjust to the real repository
 HOMEPAGE="https://github.com/haschka/iame"
 EGIT_REPO_URI="https://github.com/haschka/iame.git"
@@ -16,7 +16,7 @@ LICENSE="|| ( Apache-2.0 MIT )"
 # Dependent crate licenses are not tracked for the live ebuild
 SLOT="0"
 
-IUSE="+calls"
+IUSE="+calls +voice"
 
 DEPEND="
 	dev-db/sqlite:3
@@ -24,6 +24,10 @@ DEPEND="
 		media-libs/gstreamer:1.0
 		media-libs/gst-plugins-base:1.0
 		media-libs/gst-plugins-bad:1.0
+	)
+	voice? (
+		media-libs/gstreamer:1.0
+		media-libs/gst-plugins-base:1.0
 	)
 "
 RDEPEND="
@@ -39,6 +43,11 @@ RDEPEND="
 		media-plugins/gst-plugins-vpx:1.0
 		media-plugins/gst-plugins-webrtc:1.0
 	)
+	voice? (
+		media-libs/gst-plugins-base:1.0[alsa,ogg]
+		media-libs/gst-plugins-good:1.0
+		media-plugins/gst-plugins-opus:1.0
+	)
 "
 BDEPEND="virtual/pkgconfig"
 
@@ -49,6 +58,7 @@ DOCS=( README.md )
 src_configure() {
 	local myfeatures=(
 		$(usev calls)
+		$(usev voice)
 	)
 	cargo_src_configure --no-default-features
 }

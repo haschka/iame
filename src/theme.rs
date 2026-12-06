@@ -176,3 +176,54 @@ pub fn pill_off() -> Style {
 pub fn matched() -> Style {
     Style::default().fg(ink()).bg(warm())
 }
+
+// ---------------------------------------------------------------------------
+// Progress bar
+
+/// A progress bar `width` cells long, filled to `frac`, drawn like qe's:
+/// filled to the eighth of a cell; in 24-bit colour a gradient from deep
+/// to bright toward the head, so the eye finds the moving end; on a solid
+/// dark track where the terminal has the colours, on `░` otherwise.
+/// `active` is the bright form (playing, chosen), the other is dimmed.
+pub fn progress_bar(width: usize, frac: f64, active: bool) -> Vec<ratatui::text::Span<'static>> {
+    use ratatui::text::Span;
+    const PART: [&str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
+    let eighths = ((frac.clamp(0.0, 1.0) * width as f64 * 8.0) + 0.5) as usize;
+    let eighths = eighths.min(width * 8);
+    let (full, rem) = (eighths / 8, eighths % 8);
+    let depth = DEPTH.load(Ordering::Relaxed);
+    let dim = tok(0x3a7a99, 67, 6);
+    let bar = if active { accent() } else { color(dim) };
+    // qe's track (#22303a) is iame's selection colour, where it would
+    // vanish; a step lighter shows on both
+    let track = color(tok(0x2e4150, 238, 8));
+    let mut out = Vec::new();
+    if full > 0 {
+        if depth == DEPTH_DIRECT && active {
+            let (r0, g0, b0) = (30.0, 96.0, 140.0);
+            let (r1, g1, b1) = (102.0, 204.0, 255.0);
+            for i in 0..full {
+                let t = if full > 1 { i as f64 / (full - 1) as f64 } else { 1.0 };
+                let c = Color::Rgb((r0 + (r1 - r0) * t) as u8, (g0 + (g1 - g0) * t) as u8, (b0 + (b1 - b0) * t) as u8);
+                out.push(Span::styled("█", Style::default().fg(c)));
+            }
+        } else {
+            out.push(Span::styled("█".repeat(full), Style::default().fg(bar)));
+        }
+    }
+    let mut used = full;
+    if rem > 0 && used < width {
+        let st = if depth == DEPTH_ANSI { Style::default().fg(bar) } else { Style::default().fg(bar).bg(track) };
+        out.push(Span::styled(PART[rem], st));
+        used += 1;
+    }
+    if used < width {
+        let rest = width - used;
+        out.push(if depth == DEPTH_ANSI {
+            Span::styled("░".repeat(rest), Style::default().fg(muted()))
+        } else {
+            Span::styled(" ".repeat(rest), Style::default().bg(track))
+        });
+    }
+    out
+}

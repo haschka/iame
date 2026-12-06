@@ -15,6 +15,7 @@ mod media;
 mod search;
 mod theme;
 mod ui;
+mod voice;
 
 use std::io::Write;
 use std::time::Duration;
@@ -141,6 +142,8 @@ async fn main() -> Result<()> {
         }
     };
 
+    matrix::persist_session_changes(client.clone(), paths.clone());
+
     if do_logout {
         matrix::logout(&client, &paths).await?;
         println!("Logged out.");
@@ -219,6 +222,7 @@ async fn run(
             }
         }
         if let Some(rid) = app.want_paginate.take()
+            && !rid.pinned
             && let Some(v) = app.views.get_mut(&rid)
             && !v.paginating
             && !v.at_start
@@ -263,6 +267,8 @@ async fn run(
                 }
             }
             _ = tick.tick() => app.tick(),
+            // ten frames a second while a voice message plays or records
+            _ = tokio::time::sleep(Duration::from_millis(100)), if app.animating() => app.tick_media(),
         }
         if app.quit {
             if app.call.is_some() {
