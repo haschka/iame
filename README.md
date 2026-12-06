@@ -36,6 +36,9 @@ voice/video calls.
   start one with `/poll Question? | Answer | Answer`.
 * **Locations** — the place and its coordinates; `Enter` opens it on
   OpenStreetMap. Send one with `/location 48.2082, 16.3738 Stephansplatz`.
+* **Your profile** — change your display name and picture with
+  `M-x profile` (or a click on your user ID at the top); pictures are
+  scaled down before they are uploaded.
 * **Member list** — who is in the room, their role (owner, admin,
   moderator, invited) and whether they are verified; mention, message or
   verify them from there. **Invite** people by name: the server's user

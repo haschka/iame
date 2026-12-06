@@ -1174,7 +1174,7 @@ fn draw_mouse_selection(f: &mut Frame, app: &mut App) {
     }
 }
 
-fn draw_top(f: &mut Frame, app: &App, area: Rect) {
+fn draw_top(f: &mut Frame, app: &mut App, area: Rect) {
     let buf = f.buffer_mut();
     let mut left = vec![Span::styled(" iame ", th::badge())];
     if app.verified == Some(false) {
@@ -1211,16 +1211,24 @@ fn draw_top(f: &mut Frame, app: &App, area: Rect) {
     right.push(Span::styled(format!("   {} ", Local::now().format("%a %d %b %H:%M")), fg(th::subtle())));
     let mut rw: usize = right.iter().map(|s| s.content.width()).sum();
     // drop the user id first, then the clock, when space runs out
+    let mut id_shown = true;
     if lw + rw + 2 > area.width as usize {
         right.drain(0..2);
         rw = right.iter().map(|s| s.content.width()).sum();
+        id_shown = false;
     }
     if lw + rw + 2 > area.width as usize {
         right.pop();
         rw = right.iter().map(|s| s.content.width()).sum();
     }
     if lw + rw + 2 <= area.width as usize {
-        sl(buf, area.x + area.width - rw as u16, area.y, &Line::from(right), rw as u16);
+        let x = area.x + area.width - rw as u16;
+        sl(buf, x, area.y, &Line::from(right), rw as u16);
+        // our user ID is the button to the profile
+        if id_shown {
+            let w = app.me.as_str().width() as u16;
+            app.hits.push((Rect { x, y: area.y, width: w, height: 1 }, Hit::Profile));
+        }
     }
 }
 
@@ -1990,7 +1998,8 @@ fn draw_echo(f: &mut Frame, app: &mut App, area: Rect) {
             let title = match p.kind {
                 PromptKind::Command => "Commands",
                 PromptKind::React => "Reactions",
-                PromptKind::Recover => "",
+                PromptKind::Recover | PromptKind::DisplayName => "",
+                PromptKind::Avatar => "Files",
             };
             let block = popup_block(title);
             let inner = block.inner(r);
@@ -2100,6 +2109,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("C-x b", "switch room (fuzzy search)"),
             ("C-x s", "spaces: list the rooms of one, browse and join"),
+            ("M-x profile", "your name and picture (or click your user ID)"),
             ("[ / ]", "previous / next space (in the room list)"),
             ("M-Up / M-Down", "previous / next room"),
             ("M-1 … M-9", "jump to room 1 … 9"),
@@ -2486,6 +2496,78 @@ fn draw_popup(f: &mut Frame, app: &mut App, area: Rect) {
             let hw = hint.width() as u16;
             if hw + 4 < r.width {
                 sl(f.buffer_mut(), r.x + r.width - hw - 2, r.y + r.height - 1, &hint, hw);
+            }
+        }
+        Popup::Profile { selected } => {
+            let actions = app.profile_actions();
+            let rect = centered(area, 64, actions.len() as u16 + 9);
+            f.render_widget(Clear, rect);
+            f.render_widget(popup_block("Your profile"), rect);
+            app.hits.push((rect, Hit::PopupArea));
+            let inner = Rect { x: rect.x + 1, y: rect.y + 1, width: rect.width - 2, height: rect.height - 2 };
+            let (name, avatar) = app.profile.clone().unwrap_or((None, None));
+            // the picture, eight cells by four, or the initial in a tile
+            let pic = Rect { x: inner.x + 2, y: inner.y + 1, width: 8, height: 4 };
+            let mut drawn = false;
+            if let Some(url) = &avatar {
+                let key = format!("av:{url}");
+                if app.images.image(&key).is_none() && app.images.want(&key) {
+                    app.image_sources.insert(key.clone(), (MediaSource::Plain(url.clone()), Some((96, 96))));
+                }
+                if app.images.image(&key).is_some() {
+                    app.images.render(&key, (8, 4), pic, 0, f.buffer_mut(), true);
+                    drawn = true;
+                }
+            }
+            if !drawn {
+                let st = Style::default().bg(user_color(app.me.as_str())).fg(th::ink());
+                f.buffer_mut().set_style(pic, st);
+                let initial: String = name
+                    .as_deref()
+                    .unwrap_or(app.me.localpart())
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().collect())
+                    .unwrap_or_default();
+                ss(f.buffer_mut(), pic.x + 3, pic.y + 1, initial, st.add_modifier(Modifier::BOLD));
+                if avatar.is_none() {
+                    ss(f.buffer_mut(), pic.x, pic.y + 3, "no photo", st);
+                }
+            }
+            let tx = pic.x + pic.width + 3;
+            let tw = (inner.x + inner.width).saturating_sub(tx + 1) as usize;
+            let loading = app.profile.is_none();
+            let shown_name = match (&name, loading) {
+                (_, true) => "…".to_string(),
+                (Some(n), _) => clean(n),
+                (None, _) => "(no display name)".to_string(),
+            };
+            ss(f.buffer_mut(), tx, pic.y, trunc_w(&shown_name, tw), th::bold());
+            ss(f.buffer_mut(), tx, pic.y + 1, trunc_w(app.me.as_str(), tw), fg(th::subtle()));
+            let device = app.client.device_id().map(|d| format!("device {d}")).unwrap_or_default();
+            ss(f.buffer_mut(), tx, pic.y + 2, trunc_w(&device, tw), muted());
+            ss(f.buffer_mut(), tx, pic.y + 3, trunc_w("Seen by everyone you share a room with.", tw), muted());
+            let rule_y = pic.y + pic.height + 1;
+            ss(f.buffer_mut(), inner.x, rule_y, "─".repeat(inner.width as usize), fg(th::frame()));
+            let selected = (*selected).min(actions.len().saturating_sub(1));
+            for (i, (_, label)) in actions.iter().enumerate() {
+                let y = rule_y + 1 + i as u16;
+                let is_sel = i == selected;
+                let st = if is_sel { Style::default().bg(th::panel()) } else { Style::default() };
+                let rr = Rect { x: inner.x, y, width: inner.width, height: 1 };
+                f.buffer_mut().set_style(rr, st);
+                let lst = if is_sel { st.fg(th::accent()).add_modifier(Modifier::BOLD) } else { st };
+                sl(f.buffer_mut(), inner.x, y, &Line::from(Span::styled(format!("  {label}"), lst)), inner.width);
+                if is_sel {
+                    f.buffer_mut()[(inner.x, y)].set_symbol("▌").set_fg(th::accent());
+                }
+                app.hits.push((rr, Hit::PopupItem(i)));
+            }
+            let mut hint = hint_line(&[("Enter", "change"), ("Esc", "close")]);
+            hint.spans.push(Span::raw(" "));
+            let hw = hint.width() as u16;
+            if hw + 4 < rect.width {
+                sl(f.buffer_mut(), rect.x + rect.width - hw - 2, rect.y + rect.height - 1, &hint, hw);
             }
         }
         Popup::Poll { id, selected, chosen } => {

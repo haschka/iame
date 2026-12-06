@@ -107,6 +107,8 @@ pub enum Hit {
     CallRoom,
     /// The conversation pane's title: opens the member list.
     Members,
+    /// Our user ID in the top bar: opens the profile.
+    Profile,
     /// The room list's title: opens the spaces.
     Spaces,
     /// "N pinned" in the conversation's title.
@@ -163,6 +165,10 @@ pub enum Popup {
         selected: usize,
         searching: bool,
         error: Option<String>,
+    },
+    /// Our profile: name and picture, to change.
+    Profile {
+        selected: usize,
     },
     /// Vote in a poll: its answers, then "End the poll" for its author.
     Poll {
@@ -223,6 +229,10 @@ pub enum PromptKind {
     Command,
     React,
     Recover,
+    /// A new display name.
+    DisplayName,
+    /// The file of a new profile picture (paths complete).
+    Avatar,
 }
 
 /// The rows of the invite dialog: the directory's answer, led by what was
@@ -360,6 +370,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("location", "<latitude>, <longitude> [description] — send a place"),
     ("pinned", "show the pinned messages of this room"),
     ("voice", "record a voice message (C-c C-a)"),
+    ("profile", "your display name and picture"),
+    ("nick", "<name> — change your display name"),
+    ("avatar", "<path> — change your profile picture"),
+    ("avatar-remove", "remove your profile picture"),
     ("spaces", "choose the space whose rooms are listed, or browse one (C-x s)"),
     ("edit", "edit the selected (or your last) message"),
     ("delete", "delete the selected message"),
@@ -451,6 +465,8 @@ pub struct App {
     /// A message to select once it shows up in the current timeline (a
     /// search match inside a thread that is being opened).
     pub pending_select: Option<OwnedEventId>,
+    /// Our display name and picture, once loaded.
+    pub profile: Option<(Option<String>, Option<matrix_sdk::ruma::OwnedMxcUri>)>,
     /// The voice message playing, by event.
     pub playing: Option<(OwnedEventId, crate::voice::Player)>,
     /// A voice message being downloaded to be played.
@@ -717,6 +733,7 @@ impl App {
             thread_texts_pending: Default::default(),
             pending_select: None,
             user_search_seq: 0,
+            profile: None,
             playing: None,
             voice_loading: None,
             recorder: None,
@@ -795,6 +812,7 @@ impl App {
                 self.spaces = spaces;
                 self.apply_space_filter();
             }
+            AppEvent::Profile(name, avatar) => self.profile = Some((name, avatar)),
             AppEvent::VoiceReady(id, path) => {
                 if self.voice_loading.as_ref() == Some(&id) {
                     self.voice_loading = None;
@@ -1456,6 +1474,38 @@ impl App {
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    /// The actions of the profile dialog, in order.
+    pub fn profile_actions(&self) -> Vec<(&'static str, &'static str)> {
+        let has_picture = self.profile.as_ref().is_some_and(|p| p.1.is_some());
+        let mut v = vec![("name", "Change your display name"), ("picture", "Change your picture")];
+        if has_picture {
+            v.push(("remove", "Remove your picture"));
+        }
+        v
+    }
+
+    fn open_profile(&mut self) {
+        matrix::load_profile(self.client.clone(), self.tx.clone());
+        self.popup = Some(Popup::Profile { selected: 0 });
+    }
+
+    fn profile_action(&mut self, action: &str) {
+        match action {
+            "name" => {
+                let current = self.profile.as_ref().and_then(|p| p.0.clone()).unwrap_or_default();
+                self.open_prompt(PromptKind::DisplayName, "Display name: ", &current);
+            }
+            "picture" => self.open_prompt(PromptKind::Avatar, "Picture: ", "~/"),
+            "remove" => {
+                self.popup = Some(Popup::Confirm {
+                    question: "Remove your profile picture?".into(),
+                    action: Action::Command("avatar-remove".into()),
+                });
+            }
+            _ => {}
         }
     }
 
@@ -2251,7 +2301,8 @@ impl App {
                     .map(|(e, n)| format!("{e}\t{n}"))
                     .collect()
             }
-            PromptKind::Recover => Vec::new(),
+            PromptKind::Recover | PromptKind::DisplayName => Vec::new(),
+            PromptKind::Avatar => path_completions(&text),
         };
     }
 
@@ -2275,7 +2326,7 @@ impl App {
                     && let Some(c) = p.completions.get(i)
                 {
                     let c = c.split('\t').next().unwrap_or("").trim_end().to_string();
-                    if p.kind == PromptKind::React || p.kind == PromptKind::Command {
+                    if matches!(p.kind, PromptKind::React | PromptKind::Command | PromptKind::Avatar) {
                         text = c;
                     }
                 } else if p.kind == PromptKind::React
@@ -2293,6 +2344,15 @@ impl App {
                         }
                     }
                     PromptKind::Recover => self.run_command(&format!("recover {text}")),
+                    PromptKind::DisplayName => self.run_command(&format!("nick {text}")),
+                    PromptKind::Avatar => {
+                        // a directory goes on completing
+                        if text.ends_with('/') {
+                            self.open_prompt(PromptKind::Avatar, "Picture: ", &text);
+                        } else {
+                            self.run_command(&format!("avatar {text}"));
+                        }
+                    }
                 }
                 return;
             }
@@ -2300,7 +2360,8 @@ impl App {
                 if p.completions.is_empty() {
                     return;
                 }
-                if p.completions.len() == 1 || p.kind == PromptKind::Command && key.code == KeyCode::Tab {
+                let paths = matches!(p.kind, PromptKind::Command | PromptKind::Avatar);
+                if p.completions.len() == 1 || paths && key.code == KeyCode::Tab {
                     // complete common prefix / single
                     let first = p.completions[p.comp_index.unwrap_or(0)]
                         .split('\t')
@@ -2308,8 +2369,13 @@ impl App {
                         .unwrap_or("")
                         .trim_end()
                         .to_string();
-                    if p.kind == PromptKind::Command {
-                        let suffix = if first.ends_with('/') || first.starts_with("upload ") { "" } else { " " };
+                    if paths {
+                        let suffix =
+                            if first.ends_with('/') || first.starts_with("upload ") || p.kind == PromptKind::Avatar {
+                                ""
+                            } else {
+                                " "
+                            };
                         if p.completions.len() == 1 || p.comp_index.is_some() {
                             p.editor.set_text(&format!("{first}{suffix}"));
                             self.update_completions();
@@ -2609,6 +2675,28 @@ impl App {
                     }
                 }
                 self.popup = Some(Popup::Invite { editor, results, selected, searching, error });
+            }
+            Popup::Profile { mut selected } => {
+                if cancel {
+                    return;
+                }
+                let actions = self.profile_actions();
+                match key.code {
+                    KeyCode::Enter => {
+                        if let Some((a, _)) = actions.get(selected) {
+                            self.profile_action(a);
+                        }
+                        return;
+                    }
+                    KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => {
+                        selected = (selected + 1).min(actions.len().saturating_sub(1))
+                    }
+                    KeyCode::Char('n') if ctrl => selected = (selected + 1).min(actions.len().saturating_sub(1)),
+                    KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => selected = selected.saturating_sub(1),
+                    KeyCode::Char('p') if ctrl => selected = selected.saturating_sub(1),
+                    _ => {}
+                }
+                self.popup = Some(Popup::Profile { selected });
             }
             Popup::Poll { id, mut selected, mut chosen } => {
                 if cancel {
@@ -2951,6 +3039,7 @@ impl App {
                     Some(Hit::CallHangup) => self.run_command("hangup"),
                     Some(Hit::Members) => self.cmd_members(),
                     Some(Hit::Spaces) => self.open_spaces(),
+                    Some(Hit::Profile) => self.open_profile(),
                     Some(Hit::Pinned) => self.open_pinned(),
                     Some(Hit::PinnedBack) => self.close_pinned(),
                     Some(Hit::ThreadBack) => self.close_thread(),
@@ -3036,6 +3125,11 @@ impl App {
             Popup::Invite { editor, results, .. } => {
                 if let Some(hit) = invite_candidates(editor.text(), &results).get(i).cloned() {
                     self.invite_user(hit);
+                }
+            }
+            Popup::Profile { .. } => {
+                if let Some((a, _)) = self.profile_actions().get(i) {
+                    self.profile_action(a);
                 }
             }
             Popup::Poll { id, chosen, .. } => {
@@ -3734,6 +3828,24 @@ impl App {
             }
             "pinned" => self.open_pinned(),
             "voice" => self.start_recording(),
+            "profile" => self.open_profile(),
+            "nick" => {
+                if arg.is_empty() {
+                    return self.profile_action("name");
+                }
+                matrix::set_display_name(self.client.clone(), arg.to_string(), self.tx.clone());
+            }
+            "avatar" => {
+                if arg.is_empty() {
+                    return self.profile_action("picture");
+                }
+                let path = expand_tilde(arg);
+                if !path.is_file() {
+                    return self.error(format!("No such file: {}", path.display()));
+                }
+                matrix::set_avatar(self.client.clone(), path, self.tx.clone());
+            }
+            "avatar-remove" => matrix::remove_avatar(self.client.clone(), self.tx.clone()),
             "spaces" => self.open_spaces(),
             "edit" => self.cmd_edit(),
             "delete" | "redact" => self.cmd_delete(),

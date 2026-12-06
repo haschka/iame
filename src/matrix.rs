@@ -98,6 +98,8 @@ pub enum AppEvent {
     UserSearch(u64, std::result::Result<Vec<UserHit>, String>),
     /// The joined spaces, top-level ones each followed by their subspaces.
     Spaces(Vec<SpaceEntry>),
+    /// Our own profile: display name and picture.
+    Profile(Option<String>, Option<OwnedMxcUri>),
     /// A voice message is downloaded and can be played.
     VoiceReady(OwnedEventId, PathBuf),
     /// The rooms of a space, joined or not (its directory).
@@ -1310,6 +1312,90 @@ pub fn upload_file(tl: Arc<Timeline>, path: PathBuf, tx: UnboundedSender<AppEven
             }
             Err(e) => {
                 let _ = tx.send(AppEvent::Error(format!("Upload failed: {e}")));
+            }
+        }
+    });
+}
+
+/// Load our display name and picture from the server.
+pub fn load_profile(client: Client, tx: UnboundedSender<AppEvent>) {
+    tokio::spawn(async move {
+        let account = client.account();
+        let name = account.get_display_name().await.ok().flatten();
+        let avatar = account.get_avatar_url().await.ok().flatten();
+        let _ = tx.send(AppEvent::Profile(name, avatar));
+    });
+}
+
+/// Set our display name (for every room), then load the profile again.
+pub fn set_display_name(client: Client, name: String, tx: UnboundedSender<AppEvent>) {
+    tokio::spawn(async move {
+        match client.account().set_display_name(Some(&name)).await {
+            Ok(()) => {
+                let _ = tx.send(AppEvent::Status(format!("You are {name} now")));
+                load_profile(client, tx);
+            }
+            Err(e) => {
+                let _ = tx.send(AppEvent::Error(format!("Could not change your name: {e}")));
+            }
+        }
+    });
+}
+
+/// Make the picture at `path` our profile picture. Large pictures are
+/// scaled down to 1024 pixels on the longer side first; profile pictures
+/// are shown small, and nobody needs to download a 12 megapixel photo.
+pub fn set_avatar(client: Client, path: PathBuf, tx: UnboundedSender<AppEvent>) {
+    tokio::spawn(async move {
+        let prepared = tokio::task::spawn_blocking(move || -> Result<(mime_guess::mime::Mime, Vec<u8>)> {
+            let bytes = std::fs::read(&path).with_context(|| format!("can't read {}", path.display()))?;
+            let img = image::load_from_memory(&bytes).context("that is not a picture iame can read")?;
+            if img.width() <= 1024 && img.height() <= 1024 {
+                let mime = mime_guess::from_path(&path).first_or_octet_stream();
+                if mime.type_() == mime_guess::mime::IMAGE {
+                    return Ok((mime, bytes));
+                }
+            }
+            let small = img.thumbnail(1024, 1024);
+            let mut out = std::io::Cursor::new(Vec::new());
+            small.write_to(&mut out, image::ImageFormat::Png)?;
+            Ok((mime_guess::mime::IMAGE_PNG, out.into_inner()))
+        })
+        .await;
+        let (mime, data) = match prepared {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                let _ = tx.send(AppEvent::Error(format!("Could not use the picture: {e:#}")));
+                return;
+            }
+            Err(e) => {
+                let _ = tx.send(AppEvent::Error(format!("Could not use the picture: {e}")));
+                return;
+            }
+        };
+        let _ = tx.send(AppEvent::Status("Uploading your picture…".into()));
+        match client.account().upload_avatar(&mime, data).await {
+            Ok(_) => {
+                let _ = tx.send(AppEvent::Status("Your picture is changed".into()));
+                load_profile(client, tx);
+            }
+            Err(e) => {
+                let _ = tx.send(AppEvent::Error(format!("Could not change your picture: {e}")));
+            }
+        }
+    });
+}
+
+/// Remove our profile picture.
+pub fn remove_avatar(client: Client, tx: UnboundedSender<AppEvent>) {
+    tokio::spawn(async move {
+        match client.account().set_avatar_url(None).await {
+            Ok(()) => {
+                let _ = tx.send(AppEvent::Status("Your picture is removed".into()));
+                load_profile(client, tx);
+            }
+            Err(e) => {
+                let _ = tx.send(AppEvent::Error(format!("Could not remove your picture: {e}")));
             }
         }
     });
