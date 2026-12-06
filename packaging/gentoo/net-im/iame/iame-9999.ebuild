@@ -71,5 +71,8 @@ pkg_postinst() {
 
 src_unpack() {
 	git-r3_src_unpack
+	# cargo fetch/vendor work on the Cargo.toml of the current directory
+	pushd "${S}" >/dev/null || die
 	cargo_live_src_unpack
+	popd >/dev/null || die
 }

@@ -7,12 +7,12 @@
 //!
 //! ```text
 //!  iame                                   @me:server  ● online  E2EE  Sun 06 Dec 14:08
-//! ┌─ Rooms  3 unread ─────┬─ Bob  encrypted ────────────────────────────────┐
+//! ╭─ Rooms  3 unread ─────┬─ Bob  encrypted ────────────────────────────────╮
 //! │ People  2             │      Bob  14:02                                 │
 //! │▌ Bob            14:02 │      Are you still up for Saturday?             │
 //! │  You: see you at …    ├─ Replying to Bob ──────────── Bob is typing… ───┤
 //! │                       │ › _                                             │
-//! └───────────────────────┴─────────────────────────────────────────────────┘
+//! ╰───────────────────────┴─────────────────────────────────────────────────╯
 //!  RET send   M-RET newline   ↑ messages   C-x b rooms   M-x commands   F1 help
 //! ```
 
@@ -815,10 +815,10 @@ fn draw_frame(buf: &mut Buffer, r: Rect, split: u16, divider_hot: bool) {
         buf[(x0, y)].set_symbol("│").set_style(st);
         buf[(x1, y)].set_symbol("│").set_style(st);
     }
-    buf[(x0, y0)].set_symbol("┌");
-    buf[(x1, y0)].set_symbol("┐");
-    buf[(x0, y1)].set_symbol("└");
-    buf[(x1, y1)].set_symbol("┘");
+    buf[(x0, y0)].set_symbol("╭");
+    buf[(x1, y0)].set_symbol("╮");
+    buf[(x0, y1)].set_symbol("╰");
+    buf[(x1, y1)].set_symbol("╯");
     if split > x0 && split < x1 {
         let dst = if divider_hot { fg(th::accent()) } else { st };
         for y in y0 + 1..y1 {
@@ -830,7 +830,7 @@ fn draw_frame(buf: &mut Buffer, r: Rect, split: u16, divider_hot: bool) {
 }
 
 /// Write a pane title into a border line starting at the corner `x`:
-/// `┌─ Title  meta ───`.
+/// `╭─ Title  meta ───`.
 fn border_title(buf: &mut Buffer, x: u16, y: u16, max_w: u16, spans: Vec<Span<'static>>) {
     if max_w < 4 {
         return;
@@ -1742,7 +1742,7 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 fn popup_block(title: &str) -> WBlock<'static> {
-    let b = WBlock::default().borders(Borders::ALL).border_type(BorderType::Plain).border_style(fg(th::accent()));
+    let b = WBlock::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(fg(th::accent()));
     if title.is_empty() {
         b
     } else {
